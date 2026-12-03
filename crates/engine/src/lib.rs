@@ -197,7 +197,7 @@ impl Session {
 
             (Vec::new(), None, vet, None, Vec::new())
         } else {
-            if !options.cache && script_files.len() > jobs {
+            if (!options.cache || !cache_warm) && script_files.len() > jobs {
                 script_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size));
             }
 

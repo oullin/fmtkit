@@ -321,6 +321,10 @@ impl Round<'_> {
             let program = match parse(allocator, &text, source_type) {
                 Ok(program) => program,
                 Err(failure) => {
+                    if !verify_each_step && last.is_some() {
+                        return self.execute(allocator, source, converge, true);
+                    }
+
                     return Err(match last {
                         Some(step) => invariant(step, failure.message),
                         None => syntax_error(&text, failure),
@@ -448,6 +452,7 @@ impl Round<'_> {
                     let returning_to_round_start = converge && extra_rounds > 0 && round_start.as_deref() == Some(text.as_str());
 
                     if !verify_each_step
+                        && cursor.runs == 0
                         && schedule.get(cursor.stage).is_some_and(|s| s.step == Step::Format)
                         && !text.contains('\r')
                         && !returning_to_round_start

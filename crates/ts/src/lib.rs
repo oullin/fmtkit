@@ -47,7 +47,19 @@ pub struct Formatted {
 /// until it stops changing. A declaration file (`.d.ts`) is validated and
 /// scored but never rewritten.
 pub fn format_source(rel: &str, lang: Lang, source: &str, options: &TsFormat, score: bool) -> Result<Formatted, TsError> {
-    pipeline::run(rel, source_type(lang, rel)?, source, options, score, &pipeline::FULL)
+    let target = if score { pipeline::ScoreTarget::Output } else { pipeline::ScoreTarget::None };
+
+    pipeline::run(rel, source_type(lang, rel)?, source, options, target, false, &pipeline::FULL)
+}
+
+/// Like [`format_source`], tailored for check mode: when `score_input` is true
+/// it scores `source` on the initial parse instead of the formatted output, and
+/// skips redundant follow-up `oxfmt` convergence passes once Round 1 has
+/// already applied `oxfmt` and Round 2 pre-format passes made no edits.
+pub fn format_source_for_check(rel: &str, lang: Lang, source: &str, options: &TsFormat, score_input: bool) -> Result<Formatted, TsError> {
+    let target = if score_input { pipeline::ScoreTarget::Input } else { pipeline::ScoreTarget::None };
+
+    pipeline::run(rel, source_type(lang, rel)?, source, options, target, true, &pipeline::FULL)
 }
 
 /// Format a script embedded in a host document (a Vue `<script>`, an HTML

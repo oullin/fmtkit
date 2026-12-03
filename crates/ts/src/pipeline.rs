@@ -19,9 +19,18 @@ use std::path::Path;
 use fmtkit_config::TsFormat;
 use fmtkit_core::{LineIndex, is_declaration};
 use oxc_allocator::Allocator;
+use oxc_ast::ast::{CommentKind, Program};
 use oxc_formatter::JsFormatOptions;
 use oxc_formatter_core::SessionServices;
 use oxc_span::SourceType;
+
+/// Which text to compute complexity scores against during [`run`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScoreTarget {
+    None,
+    Output,
+    Input,
+}
 
 use crate::embed;
 use crate::fingerprint::fingerprint;
@@ -143,7 +152,16 @@ pub(crate) fn with_allocator<T>(f: impl FnOnce(&mut Allocator) -> T) -> T {
 /// Run `schedule` over `source` until a round changes nothing. Declaration
 /// files are only validated and scored: v1 neither passed nor printed them.
 /// `applied` is every step that changed the text in any round, in order.
-pub(crate) fn run(rel: &str, source_type: SourceType, source: &str, options: &TsFormat, score: bool, schedule: &[Stage]) -> Result<Formatted, TsError> {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(
+    rel: &str,
+    source_type: SourceType,
+    source: &str,
+    options: &TsFormat,
+    score: ScoreTarget,
+    check_mode: bool,
+    schedule: &[Stage],
+) -> Result<Formatted, TsError> {
     let declaration = is_declaration(Path::new(rel));
     let schedule = if declaration { &[] } else { schedule };
 
@@ -160,8 +178,8 @@ pub(crate) fn run(rel: &str, source_type: SourceType, source: &str, options: &Ts
                 (js, services)
             }
         };
-        let round = Round { rel, source_type, score, schedule, declaration, js_options, services };
-        let result = round.execute(&mut runtime.allocator, source, true);
+        let round = Round { rel, source_type, score, check_mode, schedule, declaration, js_options, services };
+        let result = round.execute(&mut runtime.allocator, source, true, false);
 
         if runtime.allocator.capacity() > MAX_RETAINED_ALLOCATOR {
             runtime.allocator = Allocator::default();
@@ -208,14 +226,15 @@ pub(crate) fn fixed_point(source: &str, mut round: impl FnMut(&str) -> Result<Fo
 /// budgets that the extra rounds of [`run`] would otherwise hide.
 #[cfg(test)]
 pub(crate) fn run_round(rel: &str, source_type: SourceType, source: &str, schedule: &[Stage]) -> Result<Formatted, TsError> {
-    Round::new(rel, source_type, &TsFormat::default(), false, schedule).execute(&mut Allocator::default(), source, false)
+    Round::new(rel, source_type, &TsFormat::default(), ScoreTarget::None, schedule).execute(&mut Allocator::default(), source, false, false)
 }
 
 /// What every round of one [`run`] shares.
 struct Round<'r> {
     rel: &'r str,
     source_type: SourceType,
-    score: bool,
+    score: ScoreTarget,
+    check_mode: bool,
     schedule: &'r [Stage],
     declaration: bool,
     js_options: JsFormatOptions,
@@ -224,22 +243,24 @@ struct Round<'r> {
 
 #[cfg(test)]
 impl<'r> Round<'r> {
-    fn new(rel: &'r str, source_type: SourceType, options: &TsFormat, score: bool, schedule: &'r [Stage]) -> Self {
+    fn new(rel: &'r str, source_type: SourceType, options: &TsFormat, score: ScoreTarget, schedule: &'r [Stage]) -> Self {
         let declaration = is_declaration(Path::new(rel));
         let schedule = if declaration { &[] } else { schedule };
         let js_options = js_options(options);
         let services = embed::services(options, &js_options);
 
-        Self { rel, source_type, score, schedule, declaration, js_options, services }
+        Self { rel, source_type, score, check_mode: false, schedule, declaration, js_options, services }
     }
 }
 
 impl Round<'_> {
     /// Execute `schedule` over `source`. When `converge` is true, repeat on
     /// changed outputs up to [`EXTRA_ROUNDS`] extra rounds without re-parsing
-    /// at round boundaries.
-    fn execute(&self, allocator: &mut Allocator, source: &str, converge: bool) -> Result<Formatted, TsError> {
-        let Self { rel, source_type, score, schedule, declaration, ref js_options, ref services } = *self;
+    /// at round boundaries. When `verify_each_step` is false, the structural
+    /// fingerprint is verified once on convergence and falls back to per-step
+    /// verification only on a mismatch (so the exact failing step is reported).
+    fn execute(&self, allocator: &mut Allocator, source: &str, converge: bool, verify_each_step: bool) -> Result<Formatted, TsError> {
+        let Self { rel, source_type, score, schedule, .. } = *self;
         let mut text = source.to_owned();
         let mut all_applied: Vec<&'static str> = Vec::new();
         let mut round_applied: Vec<&'static str> = Vec::new();
@@ -248,6 +269,7 @@ impl Round<'_> {
         let mut cursor = Cursor { stage: 0, runs: 0 };
         let mut last: Option<Step> = None;
         let mut expected: Option<u64> = None;
+        let mut input_complexity = None;
 
         'parse: loop {
             allocator.reset();
@@ -262,7 +284,12 @@ impl Round<'_> {
                 }
             };
 
-            if let (Some(input), Some(step)) = (expected, last)
+            if score == ScoreTarget::Input && input_complexity.is_none() {
+                input_complexity = Some(complexity::score_program(rel, program, &text));
+            }
+
+            if verify_each_step
+                && let (Some(input), Some(step)) = (expected, last)
                 && input != fingerprint(&text, program)
             {
                 return Err(invariant(step, "the output is not the same program as the input".to_owned()));
@@ -278,20 +305,15 @@ impl Round<'_> {
                         continue;
                     }
 
+                    if stage.step == Step::Format && self.can_skip_format(converge, extra_rounds, &round_applied, &all_applied, last, &text, program) {
+                        cursor = Cursor { stage: schedule.len(), runs: 0 };
+
+                        break;
+                    }
+
                     cursor.runs += 1;
 
-                    let output = match stage.step {
-                        Step::Pass(pass) => {
-                            let edits = pass.edits(&text, program, declaration);
-
-                            if edits.is_empty() { None } else { Some(edits.apply(&text).map_err(|conflict| invariant(stage.step, conflict.to_string()))?) }
-                        }
-                        Step::Format => {
-                            let input = template_line_breaks(&text, program);
-
-                            Some(format(allocator, &input, source_type, js_options.clone(), services).map_err(|message| invariant(stage.step, message))?)
-                        }
-                    };
+                    let output = self.run_stage(allocator, stage.step, &text, program)?;
 
                     match output {
                         Some(output) if output != text => {
@@ -326,16 +348,22 @@ impl Round<'_> {
                     round_applied.clear();
                 }
 
-                if !converge {
-                    let complexity = if score && round_applied.is_empty() { complexity::score_program(rel, program, &text) } else { Vec::new() };
+                if !converge || round_applied.is_empty() {
+                    if !verify_each_step
+                        && let Some(input) = expected
+                        && input != fingerprint(&text, program)
+                    {
+                        return self.execute(allocator, source, converge, true);
+                    }
 
-                    return Ok(Formatted { output: text, applied: round_applied, complexity });
-                }
+                    let complexity = match score {
+                        ScoreTarget::Output if converge || round_applied.is_empty() => complexity::score_program(rel, program, &text),
+                        ScoreTarget::Input => input_complexity.unwrap_or_default(),
+                        _ => Vec::new(),
+                    };
+                    let applied = if converge { all_applied } else { round_applied };
 
-                if round_applied.is_empty() {
-                    let complexity = if score { complexity::score_program(rel, program, &text) } else { Vec::new() };
-
-                    return Ok(Formatted { output: text, applied: all_applied, complexity });
+                    return Ok(Formatted { output: text, applied, complexity });
                 }
 
                 for step in round_applied.drain(..) {
@@ -345,12 +373,51 @@ impl Round<'_> {
                 }
 
                 if extra_rounds >= EXTRA_ROUNDS {
+                    if !verify_each_step && expected.is_some() {
+                        return self.execute(allocator, source, converge, true);
+                    }
+
                     return Err(TsError::Invariant { step: IDEMPOTENCY, message: format!("the output still changes after {EXTRA_ROUNDS} extra rounds") });
                 }
 
                 extra_rounds += 1;
                 round_start = None;
                 cursor = Cursor { stage: 0, runs: 0 };
+            }
+        }
+    }
+
+    /// Skip a second `oxfmt` pass once Round 1 already settled on `oxfmt`
+    /// (and in check mode, once Round 1 applied `oxfmt` and Round 2's
+    /// pre-format passes made no edits).
+    #[allow(clippy::too_many_arguments)]
+    fn can_skip_format(
+        &self,
+        converge: bool,
+        extra_rounds: usize,
+        round_applied: &[&'static str],
+        all_applied: &[&'static str],
+        last: Option<Step>,
+        text: &str,
+        program: &Program<'_>,
+    ) -> bool {
+        converge
+            && extra_rounds > 0
+            && round_applied.is_empty()
+            && ((self.check_mode && all_applied.contains(&Step::Format.name())) || (last == Some(Step::Format) && is_format_idempotent(text, program)))
+    }
+
+    fn run_stage(&self, allocator: &Allocator, step: Step, text: &str, program: &Program<'_>) -> Result<Option<String>, TsError> {
+        match step {
+            Step::Pass(pass) => {
+                let edits = pass.edits(text, program, self.declaration);
+
+                if edits.is_empty() { Ok(None) } else { edits.apply(text).map(Some).map_err(|conflict| invariant(step, conflict.to_string())) }
+            }
+            Step::Format => {
+                let input = template_line_breaks(text, program);
+
+                format(allocator, &input, self.source_type, self.js_options.clone(), &self.services).map(Some).map_err(|message| invariant(step, message))
             }
         }
     }
@@ -365,4 +432,48 @@ pub(crate) fn syntax_error(text: &str, failure: ParseFailure) -> TsError {
 
 fn invariant(step: Step, message: String) -> TsError {
     TsError::Invariant { step: step.name(), message }
+}
+
+/// Whether a second immediate `oxfmt` pass on its own output is guaranteed to
+/// be a no-op: no embedded-language templates and no inline trailing `//`
+/// comment (where oxfmt can relocate a comment and collapse lines on a second
+/// pass, e.g. `a<a//\n<a>`).
+fn is_format_idempotent(text: &str, program: &Program<'_>) -> bool {
+    if may_have_embedded_template(text) {
+        return false;
+    }
+
+    for comment in &program.comments {
+        if comment.kind != CommentKind::Line {
+            continue;
+        }
+
+        let start = comment.span.start as usize;
+        let line_start = text[..start].rfind('\n').map_or(0, |pos| pos + 1);
+
+        if !text[line_start..start].trim_end_matches([' ', '\t']).is_empty() {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn may_have_embedded_template(text: &str) -> bool {
+    if !text.contains('`') {
+        return false;
+    }
+
+    text.contains("css`")
+        || text.contains("gql`")
+        || text.contains("graphql")
+        || text.contains("html`")
+        || text.contains("md`")
+        || text.contains("styled")
+        || text.contains("/* HTML */")
+        || text.contains("/* CSS */")
+        || text.contains("/* GraphQL */")
+        || text.contains("/* Markdown */")
+        || text.contains("@Component")
+        || text.contains("<style")
 }

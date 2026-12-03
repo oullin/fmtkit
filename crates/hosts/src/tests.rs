@@ -607,3 +607,27 @@ fn an_unterminated_vue_interpolation_is_a_syntax_error() {
 fn a_hyphen_before_a_space_in_a_style_fence_panics_upstream() {
     let _ = format_real(Lang::Markdown, "```css\n.- o");
 }
+
+#[test]
+fn check_mode_and_fence_prescan_cover_plain_and_fenced_hosts() {
+    let plain = format_host_for_check("README.md", Lang::Markdown, "#   Heading\n\n```sh\necho hi\n```\n", &TsFormat::default()).expect("plain md");
+
+    assert_eq!(plain.output, "# Heading\n\n```sh\necho hi\n```\n");
+    assert_eq!(plain.applied, ["markdown"]);
+
+    // Whitespace between opening fence run and language tag is recognized.
+    assert!(markdown::has_supported_fence("```   ts\nconst x = 1\n```\n"));
+    assert!(markdown::has_supported_fence("~~~css\na { color: red }\n~~~\n"));
+    assert!(!markdown::has_supported_fence("```go\npackage main\n```\n"));
+
+    // Vue check mode reuses settled embedded scripts across rounds.
+    let vue = format_host_for_check(
+        "App.vue",
+        Lang::Vue,
+        "<template><div>{{x}}</div></template>\n<script lang=\"ts\">\nconst a = 1;\n</script>\n",
+        &TsFormat::default(),
+    )
+    .expect("vue check");
+
+    assert!(vue.output.contains("const a = 1"), "{}", vue.output);
+}

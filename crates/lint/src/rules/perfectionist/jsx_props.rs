@@ -1,7 +1,7 @@
 //! `sort-jsx-props`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName, JSXElement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::GetSpan;
 use serde_json::{Value, json};
@@ -56,6 +56,10 @@ pub struct SortJsxProps {
 impl Rule for SortJsxProps {
     fn name(&self) -> &'static str {
         "perfectionist/sort-jsx-props"
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::JSXElement])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
@@ -137,13 +141,20 @@ fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>) ->
     let sorter = Sorter { options, mode: Mode::Name };
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &PartitionComment::Off };
 
+    let has_disabled = items.iter().any(|item| item.disabled);
+
     partitions
         .iter()
         .flat_map(|partition| {
             let ordered = sorter.sort_by_groups(&items, partition, false, |_, _| false);
-            let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-            report.run(partition, &ordered, &excluding)
+            if has_disabled {
+                let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
+
+                report.run(partition, &ordered, &excluding)
+            } else {
+                report.run(partition, &ordered, &ordered)
+            }
         })
         .collect()
 }

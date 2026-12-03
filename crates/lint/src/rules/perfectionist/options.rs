@@ -272,6 +272,17 @@ pub struct When {
 }
 
 impl When {
+    pub fn is_empty(&self) -> bool {
+        self.all_names.is_none()
+            && self.selector.is_none()
+            && self.tag.is_none()
+            && self.numeric_keys_only.is_none()
+            && self.declaration_comment.is_none()
+            && self.declaration.is_none()
+            && self.calling_function.is_none()
+            && self.object_type.is_none()
+    }
+
     /// `passesAllNamesMatchPatternFilter`.
     pub fn all_names_match<S: AsRef<str>>(&self, names: &[S]) -> bool {
         self.all_names.as_ref().is_none_or(|pattern| names.iter().all(|name| pattern.matches(name.as_ref())))
@@ -317,9 +328,31 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn has_groups(&self) -> bool {
+        !self.group_names.is_empty()
+    }
+
+    pub fn uses_value(&self) -> bool {
+        self.sort.by == By::Value
+            || self.fallback.by == Some(By::Value)
+            || self
+                .groups
+                .iter()
+                .any(|group| matches!(group, Group::Override { sort, fallback, .. } if sort.by == Some(By::Value) || fallback.by == Some(By::Value)))
+            || self.custom_groups.iter().any(|custom| custom.sort.by == Some(By::Value) || custom.fallback.by == Some(By::Value))
+    }
+
+    pub fn ignores_newlines(&self) -> bool {
+        matches!(self.newlines_between, Newlines::Ignore) && matches!(self.newlines_inside, Inside::Ignore | Inside::Between) && self.groups.is_empty()
+    }
+
     /// `computeGroup`: the first custom group that matches and is used, else
     /// the first used predefined group, else `unknown`.
     pub fn compute_group(&self, predefined: &[String], matches: impl Fn(&Matcher) -> bool) -> String {
+        if self.group_names.is_empty() {
+            return "unknown".to_owned();
+        }
+
         for custom in &self.custom_groups {
             if self.group_names.contains(&custom.name) && custom.matchers.iter().any(&matches) {
                 return custom.name.clone();

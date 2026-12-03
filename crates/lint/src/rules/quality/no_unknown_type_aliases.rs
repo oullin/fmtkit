@@ -5,7 +5,7 @@
 //! ones included; a union holding `unknown` resolves to it; and aliases
 //! resolve lexically and through their type arguments (`G<unknown>`).
 
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 
 use super::super::{Context, Rule};
@@ -18,6 +18,10 @@ pub struct NoUnknownTypeAliases;
 impl Rule for NoUnknownTypeAliases {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSTypeAliasDeclaration])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

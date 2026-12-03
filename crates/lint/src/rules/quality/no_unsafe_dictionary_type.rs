@@ -6,7 +6,7 @@
 //! type parameter does; and a dictionary in a type parameter's constraint
 //! is allowed.
 
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::{GetSpan, Span};
 
@@ -22,6 +22,10 @@ pub struct NoUnsafeDictionaryType;
 impl Rule for NoUnsafeDictionaryType {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSTypeReference, AstType::TSTypeLiteral, AstType::TSMappedType, AstType::TSIndexSignature])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

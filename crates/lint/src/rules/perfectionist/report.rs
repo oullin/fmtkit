@@ -1,6 +1,7 @@
 //! `reportAllErrors` and the fixes it attaches: moving nodes with their
 //! comments, carrying trailing comments along, and fixing blank lines.
 
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use oxc_span::Span;
@@ -40,19 +41,34 @@ pub struct Report<'r> {
     pub partition_comment: &'r PartitionComment,
 }
 
-fn single_line(text: &str) -> String {
+fn single_line(text: &str) -> Cow<'_, str> {
     static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::with_flags(r"\s{2,}", "u").expect("a valid pattern"));
 
-    super::source::js_trim(&SPACES.replace_all(text, " ")).to_owned()
+    if text.bytes().all(|b| !b.is_ascii_whitespace() && b < 0x80) {
+        return Cow::Borrowed(text);
+    }
+
+    Cow::Owned(super::source::js_trim(&SPACES.replace_all(text, " ")).to_owned())
 }
 
 impl Report<'_> {
     /// `reportAllErrors` over `nodes`, given perfectionist's two sorts.
     pub fn run(&self, nodes: &[usize], sorted: &[usize], sorted_excluding_disabled: &[usize]) -> Vec<Problem> {
         let items = self.items;
+        let has_deps = self.messages.dependency_order.is_some() && nodes.iter().any(|&node| !items[node].dependencies.is_empty());
+
+        if !has_deps
+            && self.options.ignores_newlines()
+            && nodes == sorted
+            && nodes == sorted_excluding_disabled
+            && nodes.iter().all(|&node| !items[node].disabled)
+        {
+            return Vec::new();
+        }
+
         let index: FxHashMap<usize, usize> = sorted.iter().enumerate().map(|(i, &node)| (node, i)).collect();
         let index_excluding: FxHashMap<usize, usize> = sorted_excluding_disabled.iter().enumerate().map(|(i, &node)| (node, i)).collect();
-        let cycles = if self.messages.dependency_order.is_some() { circular(items, nodes) } else { FxHashSet::default() };
+        let cycles = if has_deps { circular(items, nodes) } else { FxHashSet::default() };
         let mut fix: Option<Vec<Edit>> = None;
         let mut problems = Vec::new();
 
@@ -60,10 +76,8 @@ impl Report<'_> {
             let left = position.checked_sub(1).map(|i| nodes[i]);
             let right_group = self.options.group_index(&items[right].group);
             let right_index = index.get(&right).copied().unwrap_or(0);
-            let unordered = self
-                .messages
-                .dependency_order
-                .and_then(|_| nodes[..position].iter().copied().find(|&other| !cycles.contains(&other) && depends(items, right, other)));
+            let unordered =
+                if has_deps { nodes[..position].iter().copied().find(|&other| !cycles.contains(&other) && depends(items, right, other)) } else { None };
             let mut ids = Vec::new();
 
             if let Some(left) = left {

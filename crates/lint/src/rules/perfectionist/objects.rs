@@ -1,10 +1,10 @@
 //! `sort-objects`: object literals and object patterns.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, AssignmentTarget, AssignmentTargetMaybeDefault, AssignmentTargetProperty, BindingPattern, ChainElement, Expression,
     ObjectPropertyKind, PropertyKey, SimpleAssignmentTarget,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, AstNodes, NodeId};
 use oxc_span::{GetSpan, Span};
 use rustc_hash::FxHashSet;
@@ -16,7 +16,7 @@ use super::regex::RegexOption;
 use super::report::{Messages, Problem, Report};
 use super::sort::{Item, Mode, Sorter, sort_by_dependencies};
 use super::source::{Src, js_trim};
-use super::{Base, File, deps, emit, key_name, should_partition, size, subtree};
+use super::{Base, File, deps, emit, key_name, should_partition, size};
 use crate::rules::{Context, Rule};
 
 pub static SCHEMA: Schema = Schema {
@@ -99,6 +99,10 @@ impl Rule for SortObjects {
         "perfectionist/sort-objects"
     }
 
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::ObjectExpression, AstType::ObjectPattern, AstType::ObjectAssignmentTarget])
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let source = ctx.source();
         let nodes = ctx.semantic.nodes();
@@ -131,31 +135,41 @@ impl Rule for SortObjects {
 
         let file = File::new(ctx, &self.base.directive);
         let src = file.src(source);
-        let names: Vec<&str> = entries
-            .iter()
-            .filter_map(|entry| match entry {
-                Entry::Property(property) => Some(property.name.as_str()),
-                Entry::Break => None,
-            })
-            .collect();
-        let parents = parents(nodes, node.id());
-        let numeric_keys_only = !destructured && entries.iter().all(|entry| matches!(entry, Entry::Property(property) if property.numeric_key));
-        let options = self.base.select(|options| {
-            let when = &options.when;
-            let calls = |&id: &NodeId| matches!(nodes.kind(id), AstKind::CallExpression(_));
-            let declarations = |&id: &NodeId| !matches!(nodes.kind(id), AstKind::CallExpression(_));
+        let options = if self.base.candidates.is_empty() {
+            &self.base.fallback
+        } else if self.base.candidates.len() == 1 && self.base.candidates[0].when.is_empty() {
+            &self.base.candidates[0]
+        } else {
+            let names: Vec<&str> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Property(property) => Some(property.name.as_str()),
+                    Entry::Break => None,
+                })
+                .collect();
+            let parents = parents(nodes, node.id());
+            let numeric_keys_only = !destructured && entries.iter().all(|entry| matches!(entry, Entry::Property(property) if property.numeric_key));
 
-            when.all_names_match(&names)
-                && when.object_type.is_none_or(|wanted| (wanted == ObjectType::Destructured) == destructured)
-                && when.calling_function.as_ref().is_none_or(|pattern| pattern.matches_scoped(&parents, calls, |&id| vec![callee_text(src, nodes, id)]))
-                && when.declaration.as_ref().is_none_or(|pattern| pattern.matches_scoped(&parents, declarations, |&id| vec![declaration_name(src, nodes, id)]))
-                && when.numeric_keys_only.is_none_or(|wanted| wanted == numeric_keys_only)
-                && when
-                    .declaration_comment
-                    .as_ref()
-                    .is_none_or(|pattern| pattern.matches_scoped(&parents, |_| true, |&id| declaration_comments(src, nodes, id)))
-                && when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id()))
-        });
+            self.base.select(|options| {
+                let when = &options.when;
+                let calls = |&id: &NodeId| matches!(nodes.kind(id), AstKind::CallExpression(_));
+                let declarations = |&id: &NodeId| !matches!(nodes.kind(id), AstKind::CallExpression(_));
+
+                when.all_names_match(&names)
+                    && when.object_type.is_none_or(|wanted| (wanted == ObjectType::Destructured) == destructured)
+                    && when.calling_function.as_ref().is_none_or(|pattern| pattern.matches_scoped(&parents, calls, |&id| vec![callee_text(src, nodes, id)]))
+                    && when
+                        .declaration
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches_scoped(&parents, declarations, |&id| vec![declaration_name(src, nodes, id)]))
+                    && when.numeric_keys_only.is_none_or(|wanted| wanted == numeric_keys_only)
+                    && when
+                        .declaration_comment
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.matches_scoped(&parents, |_| true, |&id| declaration_comments(src, nodes, id)))
+                    && when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id()))
+            })
+        };
 
         if !options.styled_components && !destructured && is_style_component(nodes, node.id()) {
             return;
@@ -174,6 +188,9 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
     let mut defaults = Vec::new();
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
 
+    let has_groups = options.has_groups();
+    let uses_value = options.uses_value();
+
     for entry in entries {
         let property = match entry {
             Entry::Property(property) if destructured || !options.partition_by_computed_key || !property.computed => property,
@@ -184,10 +201,14 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
         };
         let span = property.span;
         let last = partitions.last().and_then(|partition| partition.last()).map(|&i| items[i].span);
-        let selectors: [&str; 2] = [if property.method { "method" } else { "property" }, "member"];
-        let modifiers: Vec<&str> = if src.line(span.start) == src.line(span.end) { Vec::new() } else { vec!["multiline"] };
-        let group = options
-            .compute_group(&predefined_groups(&selectors, &modifiers), |matcher| matcher.matches(&property.name, property.value, &selectors, &modifiers));
+        let group = if has_groups {
+            let selectors: [&str; 2] = [if property.method { "method" } else { "property" }, "member"];
+            let modifiers: Vec<&str> = if src.line(span.start) == src.line(span.end) { Vec::new() } else { vec!["multiline"] };
+
+            options.compute_group(&predefined_groups(&selectors, &modifiers), |matcher| matcher.matches(&property.name, property.value, &selectors, &modifiers))
+        } else {
+            "unknown".to_owned()
+        };
         let dependency_names = if destructured { unique(property.bound) } else { vec![property.name.clone()] };
         let mut dependencies = Vec::new();
 
@@ -209,7 +230,7 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
         items.push(Item {
             span,
             name: property.name,
-            value: property.value.unwrap_or_default().to_owned(),
+            value: if uses_value { property.value.unwrap_or_default().to_owned() } else { String::new() },
             size: size(src, span),
             group,
             partition: partitions.len(),
@@ -222,9 +243,8 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
 
     if options.experimental {
         let spans: Vec<Span> = items.iter().map(|item| item.span).collect();
-        let candidates = subtree(nodes, object);
         let ignore = |reference: &deps::Reference<'_>| deferred(nodes, reference.node, spans[reference.referencing], options.ignore_callback.as_ref());
-        let referenced = deps::referenced(ctx.semantic, &candidates, &spans, ignore, |_| Vec::new());
+        let referenced = deps::referenced_in_subtree(ctx.semantic, object, &spans, ignore, |_| Vec::new());
 
         deps::apply(&mut items, &referenced);
     }
@@ -237,8 +257,9 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
     };
     let all: Vec<usize> = (0..items.len()).collect();
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
+    let ordered = ordering(false);
 
-    report.run(&all, &ordering(false), &ordering(true))
+    if items.iter().any(|item| item.disabled) { report.run(&all, &ordered, &ordering(true)) } else { report.run(&all, &ordered, &ordered) }
 }
 
 fn unique(names: Vec<String>) -> Vec<String> {

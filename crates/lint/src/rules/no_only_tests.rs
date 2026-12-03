@@ -1,7 +1,7 @@
 //! `eslint-plugin-no-only-tests` 3.4.0: `no-only-tests/no-only-tests`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, StaticMemberExpression};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use serde_json::Value;
 
@@ -83,6 +83,10 @@ fn strings(key: &str, value: &Value) -> Result<Vec<String>, String> {
 impl Rule for NoOnlyTests {
     fn name(&self) -> &'static str {
         Self::NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::IdentifierName, AstType::IdentifierReference, AstType::BindingIdentifier, AstType::LabelIdentifier])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

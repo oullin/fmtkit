@@ -1,8 +1,8 @@
 //! `quality/no-chained-type-assertions`: no nested `as` or angle-bracket
 //! assertions, parenthesized or not, unless every link is `as const`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Expression, TSType, TSTypeName};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::{GetSpan, Span};
 
@@ -16,6 +16,10 @@ pub struct NoChainedTypeAssertions;
 impl Rule for NoChainedTypeAssertions {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSAsExpression, AstType::TSTypeAssertion])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

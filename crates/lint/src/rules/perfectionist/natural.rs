@@ -23,7 +23,7 @@ struct Chunk {
     text: String,
 }
 
-struct Record {
+pub struct Record {
     number: Option<f64>,
     chunks: Vec<Chunk>,
 }
@@ -33,8 +33,10 @@ pub fn compare(a: &str, b: &str, collator: &CollatorBorrowed<'static>) -> Orderi
         return Ordering::Equal;
     }
 
-    let (a, b) = (record(a), record(b));
+    compare_records(&record(a), &record(b), collator)
+}
 
+pub fn compare_records(a: &Record, b: &Record, collator: &CollatorBorrowed<'static>) -> Ordering {
     if let (Some(x), Some(y)) = (a.number, b.number) {
         return compare_numbers(x, y);
     }
@@ -42,8 +44,17 @@ pub fn compare(a: &str, b: &str, collator: &CollatorBorrowed<'static>) -> Orderi
     compare_chunks(&a.chunks, &b.chunks, collator)
 }
 
-fn record(value: &str) -> Record {
-    let text: String = value.to_lowercase().trim_matches(is_js_space).to_owned();
+pub fn record(value: &str) -> Record {
+    let text: String = if value.is_ascii() {
+        value.to_ascii_lowercase().trim_matches(is_js_space).to_owned()
+    } else {
+        value.to_lowercase().trim_matches(is_js_space).to_owned()
+    };
+
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-' || b == b'$') && text != "infinity" {
+        return Record { number: None, chunks: vec![Chunk { number: None, text }] };
+    }
+
     let number = parse_number(&text);
     let source = match number {
         Some(n) if n != 0.0 => jsnum::format(n),

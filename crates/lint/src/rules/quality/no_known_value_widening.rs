@@ -8,8 +8,8 @@
 //! known argument passed to a local type predicate whose subject parameter is
 //! `unknown` is reported too.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BindingPattern, CallExpression, Expression, TSType, TSTypePredicateName, VariableDeclarationKind};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 
@@ -27,6 +27,20 @@ pub struct NoKnownValueWidening;
 impl Rule for NoKnownValueWidening {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[
+            AstType::CallExpression,
+            AstType::VariableDeclarator,
+            AstType::PropertyDefinition,
+            AstType::AccessorProperty,
+            AstType::AssignmentExpression,
+            AstType::ReturnStatement,
+            AstType::ArrowFunctionExpression,
+            AstType::TSAsExpression,
+            AstType::TSTypeAssertion,
+        ])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

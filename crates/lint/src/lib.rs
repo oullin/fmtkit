@@ -9,6 +9,7 @@ mod oxc_bridge;
 pub mod rules;
 pub mod type_aware;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -211,45 +212,82 @@ impl Linter {
 
     /// Lint one file. Vue files lint their `<script>` blocks.
     pub fn lint(&self, rel: &str, lang: Lang, source: &str, fix: bool) -> Linted {
-        let mut allocator = Allocator::default();
-        let type_checked = self.type_checks(rel, lang);
-
-        if !fix {
-            let pass = oxc_bridge::run(&self.check, &self.natives, &allocator, rel, lang, source, false, type_checked);
-
-            return Linted { fixed: None, diagnostics: sorted(pass.diagnostics) };
-        }
-
-        let mut text = source.to_owned();
-        let mut pass = oxc_bridge::run(&self.fix, &self.natives, &allocator, rel, lang, &text, true, type_checked);
-
-        for _ in 0..MAX_FIX_ROUNDS {
-            if pass.syntax_error || pass.fixes.is_empty() {
-                break;
-            }
-
-            let Some(next) = apply_fixes(&text, pass.fixes) else { break };
-
-            allocator.reset();
-
-            let relinted = oxc_bridge::run(&self.fix, &self.natives, &allocator, rel, lang, &next, true, type_checked);
-
-            // A fix that breaks the parse is discarded along with the rest of its round.
-            if relinted.syntax_error {
-                pass.fixes = Vec::new();
-                break;
-            }
-
-            text = next;
-            pass = relinted;
-        }
-
-        // The last round's fixes are not applied, and a pass with fixes enabled
-        // reports exactly what a check would, so its diagnostics stand.
-        let fixed = (text != source).then_some(text);
-
-        Linted { fixed, diagnostics: sorted(pass.diagnostics) }
+        self.lint_for(rel, lang, source, fix, false)
     }
+
+    /// Lint one file, optionally keeping the initial (pre-fix) diagnostics when
+    /// `fix` and `report_original` are both set (used by check mode so it does
+    /// not run a second full lint pass on the original source).
+    pub fn lint_for(&self, rel: &str, lang: Lang, source: &str, fix: bool, report_original: bool) -> Linted {
+        with_allocator(|allocator| {
+            let type_checked = self.type_checks(rel, lang);
+
+            if !fix {
+                let pass = oxc_bridge::run(&self.check, &self.natives, allocator, rel, lang, source, false, type_checked);
+
+                return Linted { fixed: None, diagnostics: sorted(pass.diagnostics) };
+            }
+
+            let mut pass = oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, source, true, type_checked);
+
+            if pass.syntax_error || pass.fixes.is_empty() {
+                return Linted { fixed: None, diagnostics: sorted(pass.diagnostics) };
+            }
+
+            let initial = report_original.then(|| std::mem::take(&mut pass.diagnostics));
+            let mut text = source.to_owned();
+
+            for _ in 0..MAX_FIX_ROUNDS {
+                if pass.syntax_error || pass.fixes.is_empty() {
+                    break;
+                }
+
+                let Some(next) = apply_fixes(&text, pass.fixes) else { break };
+
+                allocator.reset();
+
+                let relinted = oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, &next, true, type_checked);
+
+                // A fix that breaks the parse is discarded along with the rest of its round.
+                if relinted.syntax_error {
+                    pass.fixes = Vec::new();
+                    break;
+                }
+
+                text = next;
+                pass = relinted;
+            }
+
+            // The last round's fixes are not applied, and a pass with fixes enabled
+            // reports exactly what a check would, so its diagnostics stand.
+            let fixed = (text != source).then_some(text);
+            let diagnostics = initial.unwrap_or(pass.diagnostics);
+
+            Linted { fixed, diagnostics: sorted(diagnostics) }
+        })
+    }
+}
+
+/// Maximum retained bump allocator capacity per worker thread (4 MiB).
+const MAX_RETAINED_ALLOCATOR: usize = 4 << 20;
+
+thread_local! {
+    static LINT_ALLOCATOR: RefCell<Allocator> = RefCell::new(Allocator::default());
+}
+
+fn with_allocator<T>(f: impl FnOnce(&mut Allocator) -> T) -> T {
+    LINT_ALLOCATOR.with(|cell| {
+        let mut allocator = cell.borrow_mut();
+        let result = f(&mut allocator);
+
+        if allocator.capacity() > MAX_RETAINED_ALLOCATOR {
+            *allocator = Allocator::default();
+        } else {
+            allocator.reset();
+        }
+
+        result
+    })
 }
 
 /// Apply the fixes that do not overlap an earlier one, as ESLint and oxlint do,

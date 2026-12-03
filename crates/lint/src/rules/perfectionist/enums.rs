@@ -1,10 +1,10 @@
 //! `sort-enums`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{
     Argument, ArrayExpressionElement, BinaryOperator, Expression, ObjectPropertyKind, PropertyKey, SimpleAssignmentTarget, TSEnumDeclaration, TSEnumMemberName,
     UnaryOperator,
 };
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, AstNodes, NodeId};
 use oxc_span::GetSpan;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use super::estree::{self, unparenthesized};
 use super::options::{Options, Schema};
 use super::report::{Messages, Report};
 use super::sort::{Item, Mode, Sorter, sort_by_dependencies};
-use super::{Base, File, deps, emit, jsnum, literal, should_partition, size, subtree};
+use super::{Base, File, deps, emit, jsnum, literal, should_partition, size};
 use crate::rules::{Context, Rule};
 
 pub static SCHEMA: Schema = Schema {
@@ -63,6 +63,10 @@ pub struct SortEnums {
 impl Rule for SortEnums {
     fn name(&self) -> &'static str {
         "perfectionist/sort-enums"
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSEnumDeclaration])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
@@ -130,10 +134,9 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, declaration: 
 
     if options.experimental {
         let spans: Vec<_> = items.iter().map(|item| item.span).collect();
-        let candidates = subtree(nodes, declaration.body.node_id.get());
-        let referenced = deps::referenced(
+        let referenced = deps::referenced_in_subtree(
             ctx.semantic,
-            &candidates,
+            declaration.body.node_id.get(),
             &spans,
             |_| false,
             |reference| {
@@ -159,8 +162,9 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, declaration: 
     };
     let all: Vec<usize> = (0..items.len()).collect();
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
+    let ordered = ordering(false);
 
-    report.run(&all, &ordering(false), &ordering(true))
+    if items.iter().any(|item| item.disabled) { report.run(&all, &ordered, &ordering(true)) } else { report.run(&all, &ordered, &ordered) }
 }
 
 /// `computeNodeName`: a string literal's value, else the source text.

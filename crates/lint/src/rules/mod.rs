@@ -8,6 +8,7 @@ use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::rc::Rc;
 
+use oxc_ast::AstType;
 use oxc_semantic::{AstNode, Semantic};
 use oxc_span::Span;
 use rustc_hash::FxHashMap;
@@ -89,6 +90,13 @@ pub trait Rule: Send + Sync {
     /// The full name, `plugin/rule`, as written in `[lint.rules]`.
     fn name(&self) -> &'static str;
 
+    /// AST node types [`Rule::run`] inspects, or `None` to visit every node.
+    /// Returning an empty slice skips the node walk for rules that only use
+    /// [`Rule::run_once`].
+    fn handles(&self) -> Option<&'static [AstType]> {
+        None
+    }
+
     /// Called for every node in source order.
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let _ = (node, ctx);
@@ -147,8 +155,61 @@ pub fn registry() -> impl Iterator<Item = (&'static str, Factory)> {
         .copied()
 }
 
-/// Run `rules` over one file.
-pub fn run_all(rules: &[Box<dyn Rule>], semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
+/// Precomputed AST-type dispatch table for a configured set of native rules.
+pub struct Dispatch {
+    by_type: Box<[Vec<u16>; 256]>,
+    has_node_rules: bool,
+}
+
+impl Default for Dispatch {
+    fn default() -> Self {
+        Self { by_type: Box::new(std::array::from_fn(|_| Vec::new())), has_node_rules: false }
+    }
+}
+
+impl Dispatch {
+    pub fn build(rules: &[Box<dyn Rule>]) -> Self {
+        let mut by_type: Box<[Vec<u16>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
+        let mut has_node_rules = false;
+
+        for (index, rule) in rules.iter().enumerate() {
+            let Ok(idx) = u16::try_from(index) else {
+                continue;
+            };
+
+            match rule.handles() {
+                Some(&[]) => {}
+                Some(types) => {
+                    has_node_rules = true;
+
+                    for &ty in types {
+                        let slot = &mut by_type[ty as usize];
+
+                        if !slot.contains(&idx) {
+                            slot.push(idx);
+                        }
+                    }
+                }
+                None => {
+                    has_node_rules = true;
+
+                    for slot in &mut by_type {
+                        slot.push(idx);
+                    }
+                }
+            }
+        }
+
+        Self { by_type, has_node_rules }
+    }
+}
+
+/// Run `rules` over one file using a precomputed [`Dispatch`] table.
+pub fn run_all_dispatched(rules: &[Box<dyn Rule>], dispatch: &Dispatch, semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
+    if rules.is_empty() {
+        return Vec::new();
+    }
+
     let mut findings = Vec::new();
     let mut ctx = Context::new(semantic, rel, &mut findings);
 
@@ -157,12 +218,25 @@ pub fn run_all(rules: &[Box<dyn Rule>], semantic: &Semantic<'_>, rel: &str) -> V
         rule.run_once(&mut ctx);
     }
 
-    for node in semantic.nodes().iter() {
-        for rule in rules {
-            ctx.enter(rule.name());
-            rule.run(node, &mut ctx);
+    if dispatch.has_node_rules {
+        for node in semantic.nodes().iter() {
+            let interested = &dispatch.by_type[node.kind().ty() as usize];
+
+            for &idx in interested {
+                let rule = &rules[usize::from(idx)];
+
+                ctx.enter(rule.name());
+                rule.run(node, &mut ctx);
+            }
         }
     }
 
     findings
+}
+
+/// Run `rules` over one file.
+pub fn run_all(rules: &[Box<dyn Rule>], semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
+    let dispatch = Dispatch::build(rules);
+
+    run_all_dispatched(rules, &dispatch, semantic, rel)
 }

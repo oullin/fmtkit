@@ -10,8 +10,8 @@
 //! `Object` and `Array`, and spreads (oxc's `no-accumulating-spread` covers
 //! them). No options.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{Argument, BindingPattern, CallExpression, Expression, FunctionType};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 
@@ -36,6 +36,10 @@ struct Reducer<'a> {
 impl Rule for NoReduceAccumulatorCopy {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::CallExpression])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

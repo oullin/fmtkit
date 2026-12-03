@@ -1,7 +1,7 @@
 //! `sort-heritage-clauses`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::TSTypeName;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::Span;
 use serde_json::{Value, json};
@@ -57,6 +57,10 @@ pub struct SortHeritageClauses {
 impl Rule for SortHeritageClauses {
     fn name(&self) -> &'static str {
         "perfectionist/sort-heritage-clauses"
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSInterfaceDeclaration, AstType::Class])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
@@ -115,13 +119,20 @@ fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<S
     let sorter = Sorter { options, mode: Mode::Name };
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
 
+    let has_disabled = items.iter().any(|item| item.disabled);
+
     partitions
         .iter()
         .flat_map(|partition| {
             let ordered = sorter.sort_by_groups(&items, partition, false, |_, _| false);
-            let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-            report.run(partition, &ordered, &excluding)
+            if has_disabled {
+                let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
+
+                report.run(partition, &ordered, &excluding)
+            } else {
+                report.run(partition, &ordered, &ordered)
+            }
         })
         .collect()
 }

@@ -1,7 +1,7 @@
 //! `sort-interfaces` and `sort-object-types`: one sorter over type members.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{PropertyKey, TSSignature, TSType};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, AstNodes, NodeId};
 use oxc_span::GetSpan;
 use serde_json::{Value, json};
@@ -69,6 +69,10 @@ pub struct SortObjectTypes {
 impl Rule for SortObjectTypes {
     fn name(&self) -> &'static str {
         if self.interfaces { "perfectionist/sort-interfaces" } else { "perfectionist/sort-object-types" }
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        if self.interfaces { Some(&[AstType::TSInterfaceDeclaration]) } else { Some(&[AstType::TSTypeLiteral]) }
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
@@ -278,6 +282,7 @@ fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_
     };
     let all: Vec<usize> = (0..items.len()).collect();
     let report = Report { src, options, items: &items, messages, partition_comment: &options.partition_comment };
+    let ordered = ordering(false);
 
-    report.run(&all, &ordering(false), &ordering(true))
+    if items.iter().any(|item| item.disabled) { report.run(&all, &ordered, &ordering(true)) } else { report.run(&all, &ordered, &ordered) }
 }

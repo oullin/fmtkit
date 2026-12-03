@@ -556,7 +556,8 @@ impl Round<'_> {
         converge
             && extra_rounds > 0
             && round_applied.is_empty()
-            && ((self.check_mode && all_applied.contains(&Step::Format.name())) || (last == Some(Step::Format) && is_format_idempotent(text, program)))
+            && is_format_idempotent(text, program)
+            && ((self.check_mode && all_applied.contains(&Step::Format.name())) || last == Some(Step::Format))
     }
 
     fn run_stage(&self, allocator: &Allocator, step: Step, text: &str, program: &Program<'_>) -> Result<Option<String>, TsError> {

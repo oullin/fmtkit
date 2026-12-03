@@ -41,12 +41,18 @@ fn read_uncached(path: &Path, size_hint: u64) -> io::Result<Vec<u8>> {
     let mut file = File::open(path)?;
     let cap = hint + 1;
     let mut buf = vec![0u8; cap];
-    let n = file.read(&mut buf)?;
+    let mut total = 0;
 
-    if n < cap {
-        buf.truncate(n);
+    while total < cap {
+        let n = file.read(&mut buf[total..])?;
 
-        return Ok(buf);
+        if n == 0 {
+            buf.truncate(total);
+
+            return Ok(buf);
+        }
+
+        total += n;
     }
 
     file.read_to_end(&mut buf)?;

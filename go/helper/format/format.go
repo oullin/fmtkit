@@ -7,27 +7,20 @@ import (
 	"bytes"
 	"fmt"
 	"go/ast"
-	goformat "go/format"
 	"go/parser"
 	"go/token"
+	"unicode/utf8"
 
 	"go.ollin.sh/fmtkit/go/helper/complexity"
 	"go.ollin.sh/fmtkit/go/helper/lint"
 	"go.ollin.sh/fmtkit/go/helper/naming"
 	"go.ollin.sh/fmtkit/go/helper/proto"
 	"go.ollin.sh/fmtkit/go/helper/spacing"
-	"golang.org/x/tools/imports"
 )
 
-// step is one formatter pass after the spacing rule.
-type step struct {
-	name    string
-	enabled bool
-	run     func([]byte) ([]byte, error)
-}
-
-// tree parses the final text once, the first time a check needs it, and
-// hands the same result to every check after it.
+// tree parses a text once, the first time a check needs it, and hands the same
+// result to every check after it. When an already-parsed AST is available it
+// reuses it directly.
 type tree struct {
 	rel    string
 	src    []byte
@@ -38,105 +31,316 @@ type tree struct {
 	parsed bool
 }
 
-// formatOnly is goimports without import resolution: it groups, sorts and
-// formats the import blocks that are already there and never reads the disk.
-var formatOnly = imports.Options{FormatOnly: true, Comments: true, TabIndent: true, TabWidth: 8}
-
-// resolving is goimports with full import resolution, as the goimports CLI
-// runs it. It reads the file's package directory and the module cache.
-var resolving = imports.Options{Comments: true, TabIndent: true, TabWidth: 8}
+type pipelineState struct {
+	req            proto.Request
+	current        []byte
+	reply          proto.Reply
+	origFset       *token.FileSet
+	origFile       *ast.File
+	curFset        *token.FileSet
+	curFile        *ast.File
+	pureBlankLines bool
+	gofmtRan       bool
+}
 
 // Process runs the steps req selects, in v1's order: spacing, gofmt,
 // goimports, then the naming and go/* checks and complexity on the final
-// text. A step that fails stops the pipeline; the reply then carries the error
-// as "<step>: <cause>", the original source as its output, and whatever
+// text (or on the input text when CheckMode is set and formatting would change
+// the file). A step that fails stops the pipeline; the reply then carries the
+// error as "<step>: <cause>", the original source as its output, and whatever
 // earlier steps reported.
 func Process(req proto.Request) proto.Reply {
-	current := req.Source
-	reply := proto.Reply{}
+	if req.Steps.ReadFromDisk {
+		reply, done := loadFromDisk(&req)
 
-	if req.Steps.Spacing {
-		violations, formatted, err := spacing.New().Apply(req.Rel, current)
-
-		if err != nil {
-			return failed(reply, req, "spacing", err)
+		if done {
+			return reply
 		}
+	}
 
-		for _, v := range violations {
-			reply.Violations = append(reply.Violations, proto.Violation{
+	st := pipelineState{req: req, current: req.Source}
+
+	if step, err := st.runSpacing(); err != nil {
+		return failed(st.reply, st.req, step, err)
+	}
+
+	if step, err := st.runGofmtStep(); err != nil {
+		return failed(st.reply, st.req, step, err)
+	}
+
+	if step, err := st.runGoimportsStep(); err != nil {
+		return failed(st.reply, st.req, step, err)
+	}
+
+	return st.finalize()
+}
+
+func loadFromDisk(req *proto.Request) (proto.Reply, bool) {
+	data, err := readFileFast(req.Abs)
+
+	if err != nil {
+		return proto.Reply{Error: fmt.Sprintf("read: %v", err)}, true
+	}
+
+	if isGeneratedBytes(data) && utf8.Valid(data) {
+		return proto.Reply{Generated: true}, true
+	}
+
+	req.Source = data
+
+	return proto.Reply{}, false
+}
+
+func (st *pipelineState) runSpacing() (string, error) {
+	if !st.req.Steps.Spacing {
+		return "", nil
+	}
+
+	res, err := spacing.New().ApplyWithInfo(st.req.Rel, st.current)
+
+	if err != nil {
+		return "spacing", err
+	}
+
+	st.origFset, st.origFile = res.Fset, res.File
+
+	if len(res.Violations) > 0 {
+		st.reply.Violations = make([]proto.Violation, len(res.Violations))
+
+		for i, v := range res.Violations {
+			st.reply.Violations[i] = proto.Violation{
 				Rule:    v.Rule,
 				Line:    wireUint(v.Line),
 				Message: v.Message,
-			})
-		}
-
-		if !bytes.Equal(formatted, current) {
-			current = formatted
-			reply.Applied = append(reply.Applied, "spacing")
+			}
 		}
 	}
 
-	steps := []step{
-		{name: "gofmt", enabled: req.Steps.Gofmt, run: goformat.Source},
-		{name: "goimports", enabled: req.Steps.Goimports, run: goimports(req)},
+	if !bytes.Equal(res.Formatted, st.current) {
+		st.current = res.Formatted
+		st.reply.Applied = append(st.reply.Applied, "spacing")
+		st.pureBlankLines = res.PureBlankLines
+	} else {
+		st.curFset, st.curFile = res.Fset, res.File
 	}
 
-	for _, s := range steps {
-		if !s.enabled {
-			continue
-		}
-
-		formatted, err := s.run(current)
-
-		if err != nil {
-			return failed(reply, req, s.name, err)
-		}
-
-		if !bytes.Equal(formatted, current) {
-			current = formatted
-			reply.Applied = append(reply.Applied, s.name)
-		}
-	}
-
-	final := newTree(req, current)
-	lint, step, err := checks(req, final)
-
-	if err != nil {
-		return failed(reply, req, step, err)
-	}
-
-	reply.Lint = lint
-
-	if req.Steps.Complexity {
-		fset, file, err := final.parse()
-
-		if err != nil {
-			return failed(reply, req, "complexity", err)
-		}
-
-		for _, fn := range complexity.ScoreFile(req.Rel, fset, file) {
-			reply.Complexity = append(reply.Complexity, proto.Score{
-				Key:        fn.Key,
-				Name:       fn.Name,
-				Line:       wireUint(fn.Line),
-				Cyclomatic: wireUint(fn.Cyclomatic),
-				Cognitive:  wireUint(fn.Cognitive),
-			})
-		}
-	}
-
-	reply.Output = current
-
-	return reply
+	return "", nil
 }
 
-// newTree prepares to parse src for the checks req turns on. Comments are
-// kept only for the line-length check, the one check that reads them.
-func newTree(req proto.Request, src []byte) *tree {
+func (st *pipelineState) runGofmtStep() (string, error) {
+	if !st.req.Steps.Gofmt {
+		return "", nil
+	}
+
+	// When spacing only inserted blank lines away from comments, check gofmt
+	// on the already-parsed original AST first to save a second parse.
+	if st.pureBlankLines && st.origFile != nil {
+		origFmt, _, _, err := runGofmt(st.req.Source, st.origFset, st.origFile, st.req.Steps.CheckMode)
+
+		if err == nil && bytes.Equal(origFmt, st.req.Source) {
+			st.gofmtRan = true
+
+			return "", nil
+		}
+	}
+
+	preserve := st.req.Steps.CheckMode && st.curFile == st.origFile
+	formatted, fset, file, err := runGofmt(st.current, st.curFset, st.curFile, preserve)
+
+	if err != nil {
+		return "gofmt", err
+	}
+
+	st.gofmtRan = true
+	st.acceptFormatted("gofmt", formatted, fset, file)
+
+	return "", nil
+}
+
+func (st *pipelineState) runGoimportsStep() (string, error) {
+	if !st.req.Steps.Goimports {
+		return "", nil
+	}
+
+	skip := !st.req.Steps.ResolveImports &&
+		st.pureBlankLines &&
+		st.gofmtRan &&
+		st.curFile == nil &&
+		st.origFile != nil &&
+		importsAlreadyClean(st.origFset, st.origFile)
+
+	if skip {
+		return "", nil
+	}
+
+	preserve := st.req.Steps.CheckMode && st.curFile == st.origFile
+	formatted, fset, file, err := runGoimports(st.req, st.current, st.curFset, st.curFile, st.gofmtRan, preserve)
+
+	if err != nil {
+		return "goimports", err
+	}
+
+	st.acceptFormatted("goimports", formatted, fset, file)
+
+	return "", nil
+}
+
+func (st *pipelineState) acceptFormatted(step string, formatted []byte, fset *token.FileSet, file *ast.File) {
+	if !bytes.Equal(formatted, st.current) {
+		st.current = formatted
+		st.reply.Applied = append(st.reply.Applied, step)
+		st.curFset, st.curFile = nil, nil
+
+		return
+	}
+
+	if fset == nil {
+		return
+	}
+
+	st.curFset, st.curFile = fset, file
+
+	if st.origFile == nil && bytes.Equal(st.current, st.req.Source) {
+		st.origFset, st.origFile = fset, file
+	}
+}
+
+func (st *pipelineState) finalize() proto.Reply {
+	changed := !bytes.Equal(st.current, st.req.Source)
+	st.reply.Changed = changed
+
+	if st.req.Steps.CheckMode && changed {
+		return st.finalizeCheckChanged()
+	}
+
+	final := newTreeWithAST(st.req, st.current, st.curFset, st.curFile)
+
+	if step, err := st.scoreAndLint(final, false); err != nil {
+		return failed(st.reply, st.req, step, err)
+	}
+
+	if !st.req.Steps.CheckMode {
+		st.reply.Output = st.current
+	}
+
+	return st.reply
+}
+
+func (st *pipelineState) finalizeCheckChanged() proto.Reply {
+	origTree := newTreeWithAST(st.req, st.req.Source, st.origFset, st.origFile)
+
+	if step, err := st.scoreAndLint(origTree, true); err != nil {
+		return failed(st.reply, st.req, step, err)
+	}
+
+	return st.reply
+}
+
+func (st *pipelineState) scoreAndLint(target *tree, checkChanged bool) (string, error) {
+	lintFound, step, err := checks(st.req, target)
+
+	if err != nil {
+		return step, err
+	}
+
+	onlyBlankLines := st.pureBlankLines && len(st.reply.Applied) == 1
+
+	if checkChanged && !onlyBlankLines && onlyLineLength(lintFound) {
+		cleared, err := st.formattedClearsLineLength()
+
+		if err != nil {
+			return "lint", err
+		}
+
+		if cleared {
+			lintFound = nil
+		}
+	}
+
+	st.reply.Lint = lintFound
+
+	if !st.req.Steps.Complexity {
+		return "", nil
+	}
+
+	fset, file, err := target.parse()
+
+	if err != nil {
+		return "complexity", err
+	}
+
+	st.reply.Complexity = scoreFile(st.req.Rel, fset, file)
+
+	return "", nil
+}
+
+func (st *pipelineState) formattedClearsLineLength() (bool, error) {
+	limits := lint.Limits{
+		MaxLineLength: int(st.req.Steps.Lint.MaxLineLength),
+		TabWidth:      int(st.req.Steps.Lint.TabWidth),
+	}
+
+	if !lint.HasLongLine(st.current, limits.MaxLineLength, limits.TabWidth) {
+		return true, nil
+	}
+
+	fmtTree := newTreeWithAST(st.req, st.current, st.curFset, st.curFile)
+	ffset, ffile, err := fmtTree.parse()
+
+	if err != nil {
+		return false, err
+	}
+
+	return len(lint.CheckFile(ffset, ffile, st.current, limits)) == 0, nil
+}
+
+func onlyLineLength(found []proto.Violation) bool {
+	if len(found) == 0 {
+		return false
+	}
+
+	for _, item := range found {
+		if item.Rule != "go/line-length" {
+			return false
+		}
+	}
+
+	return true
+}
+
+func scoreFile(rel string, fset *token.FileSet, file *ast.File) []proto.Score {
+	scored := complexity.ScoreFile(rel, fset, file)
+
+	if len(scored) == 0 {
+		return nil
+	}
+
+	out := make([]proto.Score, len(scored))
+
+	for i, fn := range scored {
+		out[i] = proto.Score{
+			Key:        fn.Key,
+			Name:       fn.Name,
+			Line:       wireUint(fn.Line),
+			Cyclomatic: wireUint(fn.Cyclomatic),
+			Cognitive:  wireUint(fn.Cognitive),
+		}
+	}
+
+	return out
+}
+
+// newTreeWithAST prepares to parse src for the checks req turns on, reusing
+// (fset, file) when already parsed with comments.
+func newTreeWithAST(req proto.Request, src []byte, fset *token.FileSet, file *ast.File) *tree {
 	mode := parser.SkipObjectResolution
 
 	if req.Steps.Lint.MaxLineLength > 0 {
 		mode = lint.Mode
+	}
+
+	if fset != nil && file != nil {
+		return &tree{rel: req.Rel, src: src, mode: mode, fset: fset, file: file, parsed: true}
 	}
 
 	return &tree{rel: req.Rel, src: src, mode: mode}
@@ -189,18 +393,24 @@ func names(req proto.Request, final *tree) ([]proto.Violation, error) {
 		return nil, err
 	}
 
-	var lint []proto.Violation
+	found := naming.CheckFile(fset, file, options)
 
-	for _, f := range naming.CheckFile(fset, file, options) {
-		lint = append(lint, proto.Violation{
+	if len(found) == 0 {
+		return nil, nil
+	}
+
+	out := make([]proto.Violation, len(found))
+
+	for i, f := range found {
+		out[i] = proto.Violation{
 			Rule:    f.Rule,
 			Line:    wireUint(f.Line),
 			Column:  wireUint(f.Column),
 			Message: f.Message,
-		})
+		}
 	}
 
-	return lint, nil
+	return out, nil
 }
 
 // lintFindings runs the go/* nesting and line-length checks req's limits turn
@@ -223,38 +433,24 @@ func lintFindings(req proto.Request, final *tree) ([]proto.Violation, error) {
 		return nil, err
 	}
 
-	var out []proto.Violation
+	found := lint.CheckFile(fset, file, final.src, limits)
 
-	for _, f := range lint.CheckFile(fset, file, final.src, limits) {
-		out = append(out, proto.Violation{
+	if len(found) == 0 {
+		return nil, nil
+	}
+
+	out := make([]proto.Violation, len(found))
+
+	for i, f := range found {
+		out[i] = proto.Violation{
 			Rule:    f.Rule,
 			Line:    wireUint(f.Line),
 			Column:  wireUint(f.Column),
 			Message: f.Message,
-		})
-	}
-
-	return out, nil
-}
-
-// goimports returns the goimports pass for req: format-only unless the request
-// opts in to import resolution, which needs the file's real location.
-func goimports(req proto.Request) func([]byte) ([]byte, error) {
-	if !req.Steps.ResolveImports {
-		return func(src []byte) ([]byte, error) {
-			return imports.Process("", src, &formatOnly)
 		}
 	}
 
-	filename := req.Abs
-
-	if filename == "" {
-		filename = req.Rel
-	}
-
-	return func(src []byte) ([]byte, error) {
-		return imports.Process(filename, src, &resolving)
-	}
+	return out, nil
 }
 
 func failed(reply proto.Reply, req proto.Request, step string, err error) proto.Reply {
@@ -273,4 +469,96 @@ func wireUint(n int) uint32 {
 	}
 
 	return uint32(min(n, int(^uint32(0))))
+}
+
+var (
+	genPrefix = []byte("// Code generated ")
+	genSuffix = []byte(" DO NOT EDIT.")
+	genBOM    = []byte("\xEF\xBB\xBF")
+	genSlash  = []byte("//")
+	genHash   = []byte("#!")
+	genOpen   = []byte("/*")
+	genClose  = []byte("*/")
+)
+
+// isGeneratedBytes mirrors fmtkit_discover::is_generated without copying
+// data into a string or scanning past the leading comment header.
+func isGeneratedBytes(data []byte) bool {
+	data = bytes.TrimPrefix(data, genBOM)
+	inBlock := false
+	lineNum := 0
+
+	for len(data) > 0 {
+		var line []byte
+
+		line, data = splitLineBytes(data)
+
+		if inBlock {
+			inBlock = !bytes.Contains(line, genClose)
+			lineNum++
+
+			continue
+		}
+
+		if isGeneratedMarker(line) {
+			return true
+		}
+
+		nextBlock, ok := advanceHeaderComment(bytes.TrimSpace(line), lineNum)
+
+		if !ok {
+			return false
+		}
+
+		inBlock = nextBlock
+		lineNum++
+	}
+
+	return false
+}
+
+func splitLineBytes(data []byte) ([]byte, []byte) {
+	var line []byte
+
+	if nl := bytes.IndexByte(data, '\n'); nl >= 0 {
+		line = data[:nl]
+		data = data[nl+1:]
+	} else {
+		line = data
+		data = nil
+	}
+
+	if len(line) > 0 && line[len(line)-1] == '\r' {
+		line = line[:len(line)-1]
+	}
+
+	return line, data
+}
+
+func isGeneratedMarker(line []byte) bool {
+	return len(line) >= len(genPrefix)+len(genSuffix) &&
+		bytes.HasPrefix(line, genPrefix) &&
+		bytes.HasSuffix(line, genSuffix)
+}
+
+func advanceHeaderComment(trimmed []byte, lineNum int) (bool, bool) {
+	if len(trimmed) == 0 || bytes.HasPrefix(trimmed, genSlash) {
+		return false, true
+	}
+
+	if lineNum == 0 && bytes.HasPrefix(trimmed, genHash) {
+		return false, true
+	}
+
+	rest, ok := bytes.CutPrefix(trimmed, genOpen)
+
+	if !ok {
+		return false, false
+	}
+
+	if end := bytes.Index(rest, genClose); end >= 0 {
+		return false, len(bytes.TrimSpace(rest[end+2:])) == 0
+	}
+
+	return true, true
 }

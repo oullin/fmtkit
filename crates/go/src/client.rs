@@ -31,7 +31,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of the helper's stderr a crash message quotes.
 const STDERR_TAIL: usize = 4 << 10;
 
-const PIPE_BUFFER: usize = 64 << 10;
+const PIPE_BUFFER: usize = 256 << 10;
 
 type Answer = Result<Reply, GoError>;
 
@@ -70,7 +70,25 @@ struct State {
 
 struct Pending {
     rel: String,
-    answer: Sender<Answer>,
+    sink: Sink,
+}
+
+enum Sink {
+    One(Sender<Answer>),
+    Batch(usize, Sender<(usize, Answer)>),
+}
+
+impl Sink {
+    fn send(self, answer: Answer) {
+        match self {
+            Self::One(tx) => {
+                let _ = tx.send(answer);
+            }
+            Self::Batch(index, tx) => {
+                let _ = tx.send((index, answer));
+            }
+        }
+    }
 }
 
 /// Why the helper can take no more requests.
@@ -203,7 +221,7 @@ impl Helper {
 
             let id = state.allocate_id();
 
-            state.pending.insert(id, Pending { rel: request.rel.clone(), answer });
+            state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::One(answer) });
 
             id
         };
@@ -219,6 +237,62 @@ impl Helper {
         }
 
         Ok(Ticket { answer: ticket })
+    }
+
+    /// Queue many small requests (e.g. `read_from_disk` requests) in batched
+    /// chunks with one completion channel instead of one channel and mutex
+    /// acquisition per file. Returns a receiver delivering `(index, reply)` as
+    /// replies arrive.
+    pub fn submit_batch(&self, requests: Vec<Request>) -> Result<Receiver<(usize, Answer)>, GoError> {
+        const CHUNK_BYTES: usize = 64 << 10;
+
+        let count = requests.len();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(count.max(1));
+
+        if count == 0 {
+            return Ok(done_rx);
+        }
+
+        let mut ids = Vec::with_capacity(count);
+
+        {
+            let mut state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+
+            state.pending.reserve(count);
+
+            for (index, request) in requests.iter().enumerate() {
+                let id = state.allocate_id();
+
+                state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::Batch(index, done_tx.clone()) });
+                ids.push(id);
+            }
+        }
+
+        let mut buf = Vec::with_capacity(CHUNK_BYTES);
+
+        for (id, request) in ids.into_iter().zip(requests) {
+            proto::encode(&Frame { id, message: Message::Process(request) }, &mut buf);
+
+            if buf.len() >= CHUNK_BYTES {
+                let chunk = std::mem::replace(&mut buf, Vec::with_capacity(CHUNK_BYTES));
+
+                if let Some(outbox) = &self.outbox {
+                    let _ = outbox.send(chunk);
+                }
+            }
+        }
+
+        if !buf.is_empty()
+            && let Some(outbox) = &self.outbox
+        {
+            let _ = outbox.send(buf);
+        }
+
+        Ok(done_rx)
     }
 
     /// Ask the helper to exit and wait for it. Requests already submitted are
@@ -335,7 +409,7 @@ impl Shared {
         };
 
         for pending in pending {
-            let _ = pending.answer.send(Err(failure.error()));
+            pending.sink.send(Err(failure.error()));
         }
     }
 
@@ -344,7 +418,7 @@ impl Shared {
             return Err(Failure::Protocol(format!("reply for unknown request id {id}")));
         };
 
-        let _ = pending.answer.send(Ok(into_reply(&pending.rel, reply)));
+        pending.sink.send(Ok(into_reply(&pending.rel, reply)));
 
         Ok(())
     }
@@ -399,6 +473,8 @@ fn into_reply(rel: &str, wire: WireReply) -> Reply {
         complexity: wire.complexity,
         lint: diagnostics(wire.lint),
         error: (!wire.error.is_empty()).then_some(wire.error),
+        changed: wire.changed,
+        generated: wire.generated,
     }
 }
 
@@ -549,7 +625,7 @@ mod tests {
 
         let (answer, _ticket) = crossbeam_channel::bounded(1);
 
-        state.pending.insert(1, super::Pending { rel: String::new(), answer });
+        state.pending.insert(1, super::Pending { rel: String::new(), sink: super::Sink::One(answer) });
 
         assert_eq!(state.allocate_id(), 2);
     }

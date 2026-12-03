@@ -5,6 +5,7 @@
 package lint
 
 import (
+	"bytes"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -68,13 +69,19 @@ func CheckFile(fset *token.FileSet, file *ast.File, src []byte, limits Limits) [
 		return nil
 	}
 
-	w := &walk{fset: fset, limits: limits}
+	tf := fset.File(file.Pos())
+
+	if limits.MaxDepth <= 0 && limits.MaxNestedFuncs <= 0 && !HasLongLine(src, limits.MaxLineLength, limits.TabWidth) {
+		return nil
+	}
+
+	w := &walk{fset: fset, tokFile: tf, limits: limits}
 
 	ast.Walk(&walker{walk: w}, file)
 
 	out := w.out
 
-	if limits.MaxLineLength > 0 {
+	if limits.MaxLineLength > 0 && HasLongLine(src, limits.MaxLineLength, limits.TabWidth) {
 		out = append(out, lineLength(fset, file, src, limits, w.strings)...)
 	}
 
@@ -87,4 +94,43 @@ func CheckFile(fset *token.FileSet, file *ast.File, src []byte, limits Limits) [
 	})
 
 	return out
+}
+
+// HasLongLine reports whether any line in src could exceed limit columns.
+// It is a fast byte scan requiring no AST.
+func HasLongLine(src []byte, limit, tabWidth int) bool {
+	if limit <= 0 {
+		return false
+	}
+
+	if tabWidth < 1 {
+		tabWidth = defaultTabWidth
+	}
+
+	minBytes := limit / tabWidth
+	start := 0
+
+	for start <= len(src) {
+		end := bytes.IndexByte(src[start:], '\n')
+
+		if end < 0 {
+			end = len(src)
+		} else {
+			end += start
+		}
+
+		line := src[start:end]
+
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+
+		if len(line) > minBytes && len(line)+bytes.Count(line, []byte("\t"))*(tabWidth-1) > limit {
+			return true
+		}
+
+		start = end + 1
+	}
+
+	return false
 }

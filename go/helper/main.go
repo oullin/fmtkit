@@ -37,6 +37,9 @@ func main() {
 		return
 	}
 
+	debug.SetGCPercent(-1)
+	debug.SetMemoryLimit(512 << 20)
+
 	if err := serve(os.Stdin, os.Stdout, runtime.GOMAXPROCS(0), format.Process); err != nil {
 		fmt.Fprintf(os.Stderr, "fmtkit-go-helper: %v\n", err)
 		os.Exit(1)
@@ -48,7 +51,7 @@ func main() {
 // in completion order, tagged with their request id. It returns once every
 // accepted request has been answered.
 func serve(in io.Reader, out io.Writer, workers int, handle handler) error {
-	reader := bufio.NewReaderSize(in, 1<<16)
+	reader := bufio.NewReaderSize(in, 256<<10)
 	frame, err := proto.ReadFrame(reader)
 
 	if errors.Is(err, io.EOF) {
@@ -87,7 +90,7 @@ func serve(in io.Reader, out io.Writer, workers int, handle handler) error {
 	for range max(workers, 1) {
 		pool.Go(func() {
 			for j := range jobs {
-				replies <- proto.AppendFrame(nil, proto.KindReply, j.id, proto.EncodeReply(run(handle, j.req)))
+				replies <- proto.EncodeReplyFrame(j.id, run(handle, j.req))
 			}
 		})
 	}
@@ -135,7 +138,7 @@ func readJobs(reader io.Reader, jobs chan<- job) error {
 // writeReplies writes every reply frame, flushing whenever the queue drains.
 // After a write error it keeps draining so the workers never block.
 func writeReplies(out io.Writer, replies <-chan []byte) error {
-	writer := bufio.NewWriterSize(out, 1<<16)
+	writer := bufio.NewWriterSize(out, 256<<10)
 
 	var failed error
 

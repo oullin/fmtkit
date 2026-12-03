@@ -22,35 +22,21 @@ type literalItemSplitter struct {
 // newLiteralItemSplitter returns a splitter bound to the shared parse state.
 func newLiteralItemSplitter(ctx *fileContext) *literalItemSplitter {
 	return &literalItemSplitter{
-		ctx:   ctx,
-		edits: map[int]string{},
+		ctx: ctx,
 	}
 }
 
-// analyze records one violation per multi-line composite literal whose items
-// share a line with a brace or with each other, and the edits that split it.
-// filename labels the returned violations.
-func (s *literalItemSplitter) analyze(filename string) []Violation {
-	var violations []Violation
+func (s *literalItemSplitter) visitLit(filename string, lit *ast.CompositeLit, violations *[]Violation) {
+	if !s.split(lit) {
+		return
+	}
 
-	ast.Inspect(s.ctx.file, func(node ast.Node) bool {
-		lit, ok := node.(*ast.CompositeLit)
-
-		if !ok || !s.split(lit) {
-			return true
-		}
-
-		violations = append(violations, Violation{
-			Rule:    "spacing",
-			File:    filename,
-			Line:    s.line(lit.Lbrace),
-			Message: "multi-line composite literal needs each item on its own line",
-		})
-
-		return true
+	*violations = append(*violations, Violation{
+		Rule:    "spacing",
+		File:    filename,
+		Line:    s.line(lit.Lbrace),
+		Message: "multi-line composite literal needs each item on its own line",
 	})
-
-	return violations
 }
 
 // split records the edits that put each item of lit on its own line and
@@ -92,15 +78,19 @@ func (s *literalItemSplitter) split(lit *ast.CompositeLit) bool {
 // add appends text to whatever is already inserted at offset, so edits that
 // land on the same byte keep the order they were recorded in.
 func (s *literalItemSplitter) add(offset int, text string) {
+	if s.edits == nil {
+		s.edits = make(map[int]string, 8)
+	}
+
 	s.edits[offset] += text
 }
 
 func (s *literalItemSplitter) line(pos token.Pos) int {
-	return s.ctx.fset.Position(pos).Line
+	return s.ctx.tokFile.Line(pos)
 }
 
 func (s *literalItemSplitter) offset(pos token.Pos) int {
-	return s.ctx.fset.Position(pos).Offset
+	return s.ctx.tokFile.Offset(pos)
 }
 
 // hasComma reports whether gap, the text between a literal's last item and its

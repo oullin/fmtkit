@@ -34,7 +34,40 @@ func newTypeOrderRewriter(ctx *fileContext) *typeOrderRewriter {
 // analyze reports every type declaration that appears after a non-type
 // declaration, labelling the returned violations with filename.
 func (r *typeOrderRewriter) analyze(filename string) []Violation {
+	if !r.ctx.hasEmbed {
+		return r.analyzePlain(filename)
+	}
+
+	return r.analyzeWithEmbeds(filename)
+}
+
+func (r *typeOrderRewriter) analyzePlain(filename string) []Violation {
 	var violations []Violation
+
+	seenNonType := false
+
+	for _, decl := range r.ctx.file.Decls {
+		if isImportDecl(decl) {
+			continue
+		}
+
+		if isTypeDecl(decl) {
+			if seenNonType {
+				violations = append(violations, r.typeOrderViolation(filename, decl))
+			}
+
+			continue
+		}
+
+		seenNonType = true
+	}
+
+	return violations
+}
+
+func (r *typeOrderRewriter) analyzeWithEmbeds(filename string) []Violation {
+	var violations []Violation
+
 	seenNonType := false
 
 	for _, block := range topLevelDeclBlocks(r.ctx.file) {
@@ -50,12 +83,7 @@ func (r *typeOrderRewriter) analyze(filename string) []Violation {
 
 		if isTypeDecl(block.decl) {
 			if seenNonType {
-				violations = append(violations, Violation{
-					Rule:    "spacing",
-					File:    filename,
-					Line:    r.ctx.fset.Position(block.decl.Pos()).Line,
-					Message: "type definitions must appear at the beginning of the file",
-				})
+				violations = append(violations, r.typeOrderViolation(filename, block.decl))
 			}
 
 			continue
@@ -67,13 +95,22 @@ func (r *typeOrderRewriter) analyze(filename string) []Violation {
 	return violations
 }
 
+func (r *typeOrderRewriter) typeOrderViolation(filename string, decl ast.Decl) Violation {
+	return Violation{
+		Rule:    "spacing",
+		File:    filename,
+		Line:    r.ctx.tokFile.Line(decl.Pos()),
+		Message: "type definitions must appear at the beginning of the file",
+	}
+}
+
 // rewrite re-parses src — which may already carry the blank lines the inserter
 // added — and splices every type declaration to the front of the file. It parses
 // its own file rather than reusing ctx because it operates on the transformed
 // bytes, and reports whether the declaration order changed.
 func (r *typeOrderRewriter) rewrite(filename string, src []byte) ([]byte, bool, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filename, src, parseMode)
 
 	if err != nil {
 		return nil, false, err

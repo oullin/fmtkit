@@ -81,7 +81,10 @@ type name struct {
 
 type checker struct {
 	fset     *token.FileSet
+	tokFile  *token.File
 	pkg      string
+	pkgNorm  string
+	stutters bool
 	options  Options
 	findings []Finding
 	// seen dedupes locals within one top-level declaration, so a name
@@ -181,10 +184,22 @@ func CheckFile(fset *token.FileSet, file *ast.File, options Options) []Finding {
 		return nil
 	}
 
-	c := &checker{fset: fset, pkg: file.Name.Name, options: options}
+	pkg := file.Name.Name
+	pkgNorm := strings.ToLower(strings.Map(keepAlphanumeric, pkg))
+	stutters := options.PackageStutter && pkgNorm != "" && pkg != "main" && !strings.HasSuffix(pkg, "_test")
+
+	c := &checker{
+		fset:     fset,
+		tokFile:  fset.File(file.Pos()),
+		pkg:      pkg,
+		pkgNorm:  pkgNorm,
+		stutters: stutters,
+		options:  options,
+		seen:     make(map[string]bool, 16),
+	}
 
 	for _, decl := range file.Decls {
-		c.seen = map[string]bool{}
+		clear(c.seen)
 
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -369,10 +384,9 @@ func (c *checker) judge(n name) {
 		c.seen[n.ident.Name] = true
 	}
 
-	pos := c.fset.Position(n.ident.Pos())
-
 	if c.options.MaxWords > 0 {
 		if message, ok := c.maxWords(n); ok {
+			pos := c.position(n.ident.Pos())
 			c.findings = append(c.findings, Finding{
 				Rule:    MaxWordsRule,
 				Line:    pos.Line,
@@ -382,8 +396,9 @@ func (c *checker) judge(n name) {
 		}
 	}
 
-	if c.options.PackageStutter && n.kind == kindPackage {
+	if c.stutters && n.kind == kindPackage {
 		if message, ok := c.stutter(n.ident.Name); ok {
+			pos := c.position(n.ident.Pos())
 			c.findings = append(c.findings, Finding{
 				Rule:    StutterRule,
 				Line:    pos.Line,
@@ -392,6 +407,14 @@ func (c *checker) judge(n name) {
 			})
 		}
 	}
+}
+
+func (c *checker) position(p token.Pos) token.Position {
+	if c.tokFile != nil {
+		return c.tokFile.Position(p)
+	}
+
+	return c.fset.Position(p)
 }
 
 func (c *checker) maxWords(n name) (string, bool) {
@@ -470,11 +493,11 @@ func discount(n name, words []string) (int, string) {
 
 // stutter reports an exported name that starts with the package name.
 func (c *checker) stutter(ident string) (string, bool) {
-	pkg := strings.ToLower(strings.Map(keepAlphanumeric, c.pkg))
-
-	if !ast.IsExported(ident) || pkg == "" || c.pkg == "main" || strings.HasSuffix(c.pkg, "_test") {
+	if !ast.IsExported(ident) {
 		return "", false
 	}
+
+	pkg := c.pkgNorm
 
 	joined, end := "", 0
 	words := Split(ident)

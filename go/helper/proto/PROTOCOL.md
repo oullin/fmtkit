@@ -4,7 +4,7 @@
 helper's stdin (requests) and stdout (replies). The helper's stderr is free-form
 diagnostics; fmtkit shows its tail only when the helper dies.
 
-Protocol version: **3** (`proto.Version` in Go, `proto::PROTOCOL_VERSION` in
+Protocol version: **4** (`proto.Version` in Go, `proto::PROTOCOL_VERSION` in
 `crates/go`). Bump it on any change to this document's layouts.
 
 ## Frames
@@ -67,17 +67,21 @@ u32    max_depth        go/max-depth limit; 0 = off
 u32    max_nested_funcs go/max-nested-funcs limit; 0 = off
 u32    max_line_length  go/line-length limit; 0 = off
 u32    tab_width        columns a tab advances to; 0 = 4
+bool   check_mode       omit output bytes and score/lint against input on change
+bool   read_from_disk   read source from abs on the helper instead of from source
 ```
 
 ### ProcessReply
 
 ```
 string               error        empty when the file was processed
-bytes                output       the final text (the input when nothing changed or on error)
+bytes                output       the final text (empty in check_mode; input on error)
 list<string>         applied      steps that changed the text, in order
 list<Violation>      violations   spacing findings against the input
 list<Score>          complexity   one per function declaration with a body
 list<Violation>      lint         naming, then go/* findings against the final text
+bool                 changed      whether formatting changed the input
+bool                 generated    whether the file carries a generated marker
 ```
 
 ```

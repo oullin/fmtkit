@@ -9,6 +9,7 @@ import (
 // walk holds what one pass over a file collects for every check.
 type walk struct {
 	fset    *token.FileSet
+	tokFile *token.File
 	limits  Limits
 	out     []Finding
 	strings []*ast.BasicLit
@@ -129,7 +130,13 @@ func (w *walker) call(call *ast.CallExpr) {
 
 func (w *walker) report(rule string, pos token.Pos, format string, level, limit int) {
 	// Physical positions: a //line directive must not move a finding.
-	at := w.fset.PositionFor(pos, false)
+	var at token.Position
+
+	if w.tokFile != nil {
+		at = w.tokFile.PositionFor(pos, false)
+	} else {
+		at = w.fset.PositionFor(pos, false)
+	}
 
 	w.out = append(w.out, Finding{
 		Rule:    rule,

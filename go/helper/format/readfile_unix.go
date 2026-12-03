@@ -1,0 +1,102 @@
+//go:build unix
+
+package format
+
+import (
+	"errors"
+	"io"
+	"os"
+	"sync"
+	"syscall"
+)
+
+const readBufSize = 64 * 1024
+
+var (
+	// Limit concurrent open/read/close syscalls to avoid APFS/VFS lock
+	// contention when many worker goroutines read thousands of files.
+	readSem = make(chan struct{}, 4)
+
+	readBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, readBufSize)
+
+			return &buf
+		},
+	}
+)
+
+// readFileFast reads path without an extra fstat syscall or second EOF read
+// for files smaller than readBufSize.
+func readFileFast(path string) ([]byte, error) {
+	readSem <- struct{}{}
+
+	defer func() { <-readSem }()
+
+	fd, err := openReadOnly(path)
+
+	if err != nil {
+		return nil, err
+	}
+
+	bufPtr := readBufPool.Get().(*[]byte)
+	buf := *bufPtr
+	n, err := readOnce(fd, buf)
+
+	if err != nil {
+		readBufPool.Put(bufPtr)
+		_ = syscall.Close(fd)
+
+		return nil, err
+	}
+
+	if n < len(buf) {
+		out := make([]byte, n)
+		copy(out, buf[:n])
+		readBufPool.Put(bufPtr)
+		_ = syscall.Close(fd)
+
+		return out, nil
+	}
+
+	// File is at least readBufSize bytes: hand the fd to os.NewFile and read
+	// the remainder.
+	file := os.NewFile(uintptr(fd), path)
+
+	defer func() { _ = file.Close() }()
+
+	rest, err := io.ReadAll(file)
+
+	if err != nil {
+		readBufPool.Put(bufPtr)
+
+		return nil, err
+	}
+
+	out := make([]byte, n+len(rest))
+	copy(out, buf[:n])
+	copy(out[n:], rest)
+	readBufPool.Put(bufPtr)
+
+	return out, nil
+}
+
+func openReadOnly(path string) (int, error) {
+	for {
+		fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
+
+		if !errors.Is(err, syscall.EINTR) {
+			return fd, err
+		}
+	}
+}
+
+func readOnce(fd int, buf []byte) (int, error) {
+	for {
+		n, err := syscall.Read(fd, buf)
+
+		if !errors.Is(err, syscall.EINTR) {
+			return n, err
+		}
+	}
+}

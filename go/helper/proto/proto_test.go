@@ -45,6 +45,7 @@ var requestFixture = proto.Request{
 var replyFixture = proto.Reply{
 	Output:  []byte("package a\n\nfunc f() {}\n"),
 	Applied: []string{"spacing", "gofmt"},
+	Changed: true,
 	Violations: []proto.Violation{
 		{Rule: "spacing", Line: 3, Message: "missing blank line"},
 		{Rule: "spacing", Line: 10, Column: 2, Message: "ünïcode ✓"},
@@ -204,8 +205,8 @@ func TestReadFrameRejectsBadInput(t *testing.T) {
 func TestDecodersRejectBadPayloads(t *testing.T) {
 	request := proto.EncodeRequest(requestFixture)
 	badBool := bytes.Clone(request)
-	// The last bool, package_stutter, sits before the four u32 go/* limits.
-	badBool[len(badBool)-17] = 2
+	// The last bool, check_mode, sits at the end of the request.
+	badBool[len(badBool)-1] = 2
 	reply := proto.EncodeReply(replyFixture)
 
 	hello := func(payload []byte) error {

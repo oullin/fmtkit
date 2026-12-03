@@ -87,7 +87,7 @@ mod tests {
     }
 
     fn source(rel: &str) -> SourceFile {
-        SourceFile { rel: rel.into(), abs: Path::new("/nowhere").join(rel), lang: Lang::from_path(Path::new(rel)).unwrap() }
+        SourceFile { rel: rel.into(), abs: Path::new("/nowhere").join(rel), lang: Lang::from_path(Path::new(rel)).unwrap(), size: 0 }
     }
 
     fn policy(allow: &[&str]) -> Complexity {

@@ -53,6 +53,9 @@ pub struct SourceFile {
     pub rel: String,
     pub abs: PathBuf,
     pub lang: Lang,
+    /// Size hint in bytes from the git index when known (0 otherwise), used to
+    /// schedule large files first without extra stat syscalls.
+    pub size: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -152,6 +155,19 @@ pub fn discover_with(
     memory: Option<&Memory>,
     repository: &mut Repository,
 ) -> Result<Discovery, DiscoverError> {
+    discover_with_sink(root, scope, files, memory, repository, None)
+}
+
+/// Like [`discover_with`], invoking `on_file` as each file is discovered during
+/// full-tree walks so callers can overlap downstream work with discovery.
+pub fn discover_with_sink(
+    root: &Path,
+    scope: &Scope,
+    files: &fmtkit_config::Files,
+    memory: Option<&Memory>,
+    repository: &mut Repository,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
+) -> Result<Discovery, DiscoverError> {
     let git = root.join(".git").exists();
     let (prefixes, missing) = resolve_paths(root, scope.cwd.as_deref(), &scope.paths)?;
 
@@ -165,9 +181,19 @@ pub fn discover_with(
     let every = scope.all || !scope.paths.is_empty();
 
     let Walked { mut files, mut modules } = match (git, every) {
-        (true, false) => Walked { files: git::changed(repository, root, &filter, memory)?, modules: Vec::new() },
-        (true, true) => git::all(repository, root, &filter, memory)?,
-        (false, _) => walk::all(root, &filter)?,
+        (true, false) => {
+            let found = git::changed(repository, root, &filter, memory)?;
+
+            if let Some(on_file) = on_file {
+                for file in &found {
+                    on_file(file);
+                }
+            }
+
+            Walked { files: found, modules: Vec::new() }
+        }
+        (true, true) => git::all(repository, root, &filter, memory, on_file)?,
+        (false, _) => walk::all(root, &filter, on_file)?,
     };
 
     files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));

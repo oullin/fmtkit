@@ -104,18 +104,20 @@ fn transform(config: &Config, linter: Option<&Linter>, mode: Mode, rel: &str, la
         applied.extend(formatted.applied.iter().map(|s| (*s).to_owned()));
 
         formatted.output
+    } else if mode == Mode::Check {
+        let formatted = fmtkit_ts::format_source_for_check(rel, lang, input, &config.ts.format, score && fixed.is_none()).map_err(|e| e.to_string())?;
+
+        applied.extend(formatted.applied.iter().map(|s| (*s).to_owned()));
+
+        // Check mode always reports complexity against the text on disk.
+        outcome.complexity = if score && fixed.is_some() { fmtkit_ts::score(rel, lang, source).map_err(|e| e.to_string())? } else { formatted.complexity };
+
+        formatted.output
     } else {
         let formatted = fmtkit_ts::format_source(rel, lang, input, &config.ts.format, score).map_err(|e| e.to_string())?;
 
         applied.extend(formatted.applied.iter().map(|s| (*s).to_owned()));
-
-        // Check mode reports against the text on disk, as lint does; scores
-        // from the formatted text would point at lines it moved.
-        outcome.complexity = if score && mode == Mode::Check && formatted.output != source {
-            fmtkit_ts::score(rel, lang, source).map_err(|e| e.to_string())?
-        } else {
-            formatted.complexity
-        };
+        outcome.complexity = formatted.complexity;
 
         formatted.output
     };

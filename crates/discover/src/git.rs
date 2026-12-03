@@ -47,9 +47,9 @@ pub(crate) fn changed(repository: &mut Repository, root: &Path, filter: &Arc<Fil
     let (staged, worktree, untracked) = thread::scope(|scope| {
         let staged = scope.spawn(|| staged(&shared.to_thread_local(), &index, filter, memory));
         let untracked = scope.spawn(|| {
-            let tracked = Tracked::new(&index, ignore_case);
+            let tracked = Tracked::new(&index, ignore_case, None);
 
-            walk::walk(root, filter, &rules, memory, sight.as_ref(), |rel| !tracked.visit(rel)).map(|walked| walked.files)
+            walk::walk(root, filter, &rules, memory, sight.as_ref(), |rel| !tracked.visit(rel), None).map(|walked| walked.files)
         });
         let worktree = worktree(&repo, &index, &patterns, filter, tracking.as_mut());
 
@@ -77,36 +77,120 @@ pub(crate) fn changed(repository: &mut Repository, root: &Path, filter: &Arc<Fil
 /// does not reach (ignored ones, or ones under an ignored directory) are
 /// looked up one by one. When the scope names only tracked files, nothing is
 /// walked.
-pub(crate) fn all(repository: &mut Repository, root: &Path, filter: &Arc<Filter>, memory: Option<&Memory>) -> Result<Walked, DiscoverError> {
+pub(crate) fn all(
+    repository: &mut Repository,
+    root: &Path,
+    filter: &Arc<Filter>,
+    memory: Option<&Memory>,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
+) -> Result<Walked, DiscoverError> {
     let repo = repository.open(root)?;
-    let index = repo.index_or_empty().map_err(git)?;
-    let tracked = Tracked::new(&index, ignore_case(&repo));
+    let ic = ignore_case(&repo);
 
-    if let Some(prefixes) = filter.prefixes()
-        && prefixes.iter().all(|rel| tracked.contains(rel))
-    {
-        let files = prefixes.iter().filter_map(|rel| filter.source_file(rel)).filter(|file| is_regular(&file.abs)).collect();
+    if let Some(prefixes) = filter.prefixes() {
+        let index = repo.index_or_empty().map_err(git)?;
+        let tracked = Tracked::new(&index, ic, None);
 
-        return Ok(Walked { files, modules: Vec::new() });
+        if prefixes.iter().all(|rel| tracked.contains(rel)) {
+            let files: Vec<SourceFile> = prefixes
+                .iter()
+                .filter_map(|rel| {
+                    let mut file = filter.source_file(rel)?;
+
+                    file.size = u64::from(tracked.size_of(rel));
+
+                    Some(file)
+                })
+                .filter(|file| is_regular(&file.abs))
+                .collect();
+
+            if let Some(on_file) = on_file {
+                for file in &files {
+                    on_file(file);
+                }
+            }
+
+            return Ok(Walked { files, modules: Vec::new() });
+        }
+
+        let mut watch = repository.watched(root).filter(|_| memory.is_some());
+        let sight = watch.as_deref_mut().map(|watch| watch.split().1);
+        let mut walked = walk::walk(
+            root,
+            filter,
+            &rules(&repo, ic),
+            memory,
+            sight.as_ref(),
+            |rel| {
+                tracked.visit(rel);
+
+                true
+            },
+            on_file,
+        )?;
+
+        if let (Some(seen), Some(watch)) = (sight.map(Sight::into_seen), watch) {
+            watch.settle(root, seen);
+        }
+
+        for file in &mut walked.files {
+            file.size = u64::from(tracked.size_of(&file.rel));
+        }
+
+        for (rel, size) in tracked.unvisited() {
+            if let Some(mut file) = filter.source_file(rel)
+                && is_regular(&file.abs)
+            {
+                file.size = u64::from(size);
+
+                if let Some(on_file) = on_file {
+                    on_file(&file);
+                }
+
+                walked.files.push(file);
+            }
+        }
+
+        return Ok(walked);
     }
 
+    // Whole-tree walk: overlap loading the git index with walking the directory
+    // tree since the walk accepts every non-ignored file unconditionally.
+    let walk_rules = rules(&repo, ic);
     let mut watch = repository.watched(root).filter(|_| memory.is_some());
     let sight = watch.as_deref_mut().map(|watch| watch.split().1);
 
-    let mut walked = walk::walk(root, filter, &rules(&repo, tracked.ignore_case), memory, sight.as_ref(), |rel| {
-        tracked.visit(rel);
+    let (index, walked) = thread::scope(|scope| {
+        let walked = scope.spawn(|| walk::walk(root, filter, &walk_rules, memory, sight.as_ref(), |_| true, on_file));
+        let index = repo.index_or_empty().map_err(git);
 
-        true
-    })?;
+        (index, join(walked))
+    });
 
     if let (Some(seen), Some(watch)) = (sight.map(Sight::into_seen), watch) {
         watch.settle(root, seen);
     }
 
-    for rel in tracked.unvisited() {
-        if let Some(file) = filter.source_file(rel)
+    let index = index?;
+    let mut walked = walked?;
+    let tracked = Tracked::new(&index, ic, Some(filter.as_ref()));
+
+    for file in &mut walked.files {
+        if let Some(size) = tracked.visit_and_size(&file.rel) {
+            file.size = u64::from(size);
+        }
+    }
+
+    for (rel, size) in tracked.unvisited() {
+        if let Some(mut file) = filter.source_file(rel)
             && is_regular(&file.abs)
         {
+            file.size = u64::from(size);
+
+            if let Some(on_file) = on_file {
+                on_file(&file);
+            }
+
             walked.files.push(file);
         }
     }
@@ -116,9 +200,8 @@ pub(crate) fn all(repository: &mut Repository, root: &Path, filter: &Arc<Filter>
 
 /// The index's regular files, each flagged once a walk passes it.
 struct Tracked<'i> {
-    entries: Vec<(&'i str, AtomicBool)>,
+    entries: Vec<(&'i str, u32, AtomicBool)>,
     lookup: TrackedLookup<'i>,
-    ignore_case: bool,
 }
 
 enum TrackedLookup<'i> {
@@ -137,12 +220,13 @@ fn ascii_fold_hash(text: &str) -> u64 {
 }
 
 impl<'i> Tracked<'i> {
-    fn new(index: &'i gix::index::State, ignore_case: bool) -> Self {
+    fn new(index: &'i gix::index::State, ignore_case: bool, filter: Option<&Filter>) -> Self {
         let cap = index.entries().len();
-        let mut entries: Vec<(&'i str, AtomicBool)> = Vec::with_capacity(cap);
+        let mut entries: Vec<(&'i str, u32, AtomicBool)> = Vec::with_capacity(if filter.is_some() { cap / 2 } else { cap });
 
         if ignore_case {
-            let mut primary: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
+            let mut primary: FxHashMap<u64, usize> =
+                FxHashMap::with_capacity_and_hasher(if filter.is_some() { cap / 2 } else { cap }, rustc_hash::FxBuildHasher);
             let mut overflow: Vec<(u64, usize)> = Vec::new();
 
             for entry in index.entries() {
@@ -153,6 +237,14 @@ impl<'i> Tracked<'i> {
                 let Ok(rel) = entry.path(index).to_str() else {
                     continue;
                 };
+
+                if let Some(filter) = filter {
+                    let name = rel.rsplit_once('/').map_or(rel, |(_, name)| name);
+
+                    if !filter.wants_filename(name) {
+                        continue;
+                    }
+                }
 
                 let hash = ascii_fold_hash(rel);
 
@@ -167,19 +259,19 @@ impl<'i> Tracked<'i> {
 
                     let idx = entries.len();
 
-                    entries.push((rel, AtomicBool::new(false)));
+                    entries.push((rel, entry.stat.size, AtomicBool::new(false)));
                     overflow.push((hash, idx));
                 } else {
                     let idx = entries.len();
 
-                    entries.push((rel, AtomicBool::new(false)));
+                    entries.push((rel, entry.stat.size, AtomicBool::new(false)));
                     primary.insert(hash, idx);
                 }
             }
 
-            Self { entries, lookup: TrackedLookup::IgnoreCase { primary, overflow }, ignore_case }
+            Self { entries, lookup: TrackedLookup::IgnoreCase { primary, overflow } }
         } else {
-            let mut exact = FxHashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
+            let mut exact = FxHashMap::with_capacity_and_hasher(if filter.is_some() { cap / 2 } else { cap }, rustc_hash::FxBuildHasher);
 
             for entry in index.entries() {
                 if !is_file(entry.mode) {
@@ -190,28 +282,48 @@ impl<'i> Tracked<'i> {
                     continue;
                 };
 
+                if let Some(filter) = filter {
+                    let name = rel.rsplit_once('/').map_or(rel, |(_, name)| name);
+
+                    if !filter.wants_filename(name) {
+                        continue;
+                    }
+                }
+
                 if let std::collections::hash_map::Entry::Vacant(slot) = exact.entry(rel) {
                     let idx = entries.len();
 
-                    entries.push((rel, AtomicBool::new(false)));
+                    entries.push((rel, entry.stat.size, AtomicBool::new(false)));
                     slot.insert(idx);
                 }
             }
 
-            Self { entries, lookup: TrackedLookup::Exact(exact), ignore_case }
+            Self { entries, lookup: TrackedLookup::Exact(exact) }
         }
     }
 
     /// Flag `rel` as passed; whether it is tracked.
     fn visit(&self, rel: &str) -> bool {
-        self.get(rel).inspect(|(_, visited)| visited.store(true, Ordering::Relaxed)).is_some()
+        self.get(rel).inspect(|(_, _, visited)| visited.store(true, Ordering::Relaxed)).is_some()
+    }
+
+    /// Flag `rel` as passed and return its index size when tracked.
+    fn visit_and_size(&self, rel: &str) -> Option<u32> {
+        self.get(rel).map(|(_, size, visited)| {
+            visited.store(true, Ordering::Relaxed);
+            *size
+        })
     }
 
     fn contains(&self, rel: &str) -> bool {
         self.get(rel).is_some()
     }
 
-    fn get(&self, rel: &str) -> Option<&(&'i str, AtomicBool)> {
+    fn size_of(&self, rel: &str) -> u32 {
+        self.get(rel).map_or(0, |(_, size, _)| *size)
+    }
+
+    fn get(&self, rel: &str) -> Option<&(&'i str, u32, AtomicBool)> {
         match &self.lookup {
             TrackedLookup::Exact(map) => map.get(rel).map(|&idx| &self.entries[idx]),
             TrackedLookup::IgnoreCase { primary, overflow } => {
@@ -227,8 +339,8 @@ impl<'i> Tracked<'i> {
         }
     }
 
-    fn unvisited(&self) -> impl Iterator<Item = &'i str> {
-        self.entries.iter().filter(|(_, visited)| !visited.load(Ordering::Relaxed)).map(|(rel, _)| *rel)
+    fn unvisited(&self) -> impl Iterator<Item = (&'i str, u32)> {
+        self.entries.iter().filter(|(_, _, visited)| !visited.load(Ordering::Relaxed)).map(|(rel, size, _)| (*rel, *size))
     }
 }
 

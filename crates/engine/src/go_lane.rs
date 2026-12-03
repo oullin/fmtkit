@@ -1,5 +1,7 @@
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
+use std::sync::mpsc;
 
 use rayon::prelude::*;
 
@@ -7,9 +9,106 @@ use fmtkit_cache::{Fresh, Lookup};
 use fmtkit_config::Config;
 use fmtkit_core::{FileOutcome, Lang, Mode, is_test_file};
 use fmtkit_discover::SourceFile;
-use fmtkit_go::{GoError, Helper, Limits, Reply, Request, Steps, Ticket};
+use fmtkit_go::{GoError, Helper, Limits, Reply, Request, Steps, StreamReceiver, Ticket};
 
 use crate::{Run, write};
+
+/// An uncached Go lane that already started streaming discovered `.go` files
+/// into `fmtkit-go-helper` while discovery walked the tree.
+pub struct Streamed {
+    helper: Helper,
+    rx: StreamReceiver,
+    files: Vec<SourceFile>,
+}
+
+/// Spawn `fmtkit-go-helper` and stream each `.go` file arriving on `incoming`
+/// directly into it so formatting overlaps filesystem discovery.
+pub fn stream_from_channel(config: &Config, mode: Mode, go_helper: Option<&Path>, incoming: &mpsc::Receiver<SourceFile>) -> Result<Streamed, GoError> {
+    let helper = Helper::spawn(go_helper)?;
+    let (mut sender, rx) = helper.start_stream()?;
+    let base_steps = Steps {
+        spacing: config.go.spacing,
+        gofmt: config.go.gofmt,
+        goimports: config.go.goimports,
+        resolve_imports: config.go.resolve_imports,
+        check_mode: mode == Mode::Check,
+        read_from_disk: true,
+        ..checks(config)
+    };
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut files = Vec::new();
+
+    for file in incoming {
+        if !seen.insert(file.rel.clone()) {
+            continue;
+        }
+
+        let mut file_steps = base_steps;
+
+        file_steps.complexity = !is_test_file(&file.abs);
+
+        let req = Request { rel: file.rel.clone(), abs: file.abs.clone(), source: Vec::new(), steps: file_steps };
+
+        files.push(file);
+        sender.push(req)?;
+    }
+
+    let _ = sender.finish();
+
+    Ok(Streamed { helper, rx, files })
+}
+
+/// Collect all replies from a [`Streamed`] uncached Go run and shut down the helper.
+pub fn collect_streamed(run: &Run<'_>, streamed: Streamed) -> Result<Vec<FileOutcome>, GoError> {
+    let Streamed { helper, rx, files } = streamed;
+    let count = files.len();
+
+    if count == 0 {
+        helper.shutdown()?;
+
+        return Ok(Vec::new());
+    }
+
+    let mut outcomes = Vec::with_capacity(count);
+
+    for _ in 0..count {
+        let (index, reply) = rx.recv()?;
+        let file = &files[index];
+
+        run.progress.tick();
+
+        if reply.generated {
+            continue;
+        }
+
+        let mut outcome = FileOutcome::new(&file.rel, Some(Lang::Go));
+
+        if let Some(error) = reply.error {
+            outcome.error = Some(error);
+            outcomes.push(outcome);
+            continue;
+        }
+
+        outcome.changed = reply.changed;
+        outcome.applied = reply.applied;
+        outcome.violations = reply.violations;
+        outcome.complexity = reply.complexity;
+        outcome.lint = reply.lint;
+
+        if outcome.changed
+            && run.mode == Mode::Format
+            && let Err(e) = write::atomic(&file.abs, &reply.output)
+        {
+            outcome.error = Some(format!("write: {e}"));
+        }
+
+        outcomes.push(outcome);
+    }
+
+    helper.shutdown()?;
+
+    Ok(outcomes)
+}
 
 enum Pending<'f> {
     Done(Option<FileOutcome>),

@@ -24,7 +24,13 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use crate::filter::Filter;
 use crate::memory::{Context, Listing, Memory, Stamp};
 use crate::watch::{Sight, Sighting};
-use crate::{DiscoverError, Walked};
+use crate::{DiscoverError, SourceFile, Walked};
+
+static WALK_POOL: OnceLock<Result<rayon::ThreadPool, String>> = OnceLock::new();
+
+fn walk_pool(threads: usize) -> Result<&'static rayon::ThreadPool, String> {
+    WALK_POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().num_threads(threads).build().map_err(|err| err.to_string())).as_ref().map_err(Clone::clone)
+}
 
 /// One directory's `.gitignore`, chained to the nearest parent that has one.
 /// The file is read the first time a path below it is matched.
@@ -45,6 +51,7 @@ struct Walk<'a, K> {
     global_matcher: OnceLock<Gitignore>,
     memory: Option<&'a Memory>,
     sight: Option<&'a Sight<'a>>,
+    on_file: Option<&'a (dyn Fn(&SourceFile) + Sync)>,
     found: Mutex<Walked>,
     failure: Mutex<Option<DiscoverError>>,
 }
@@ -59,14 +66,12 @@ pub(super) fn walk<K>(
     sight: Option<&Sight<'_>>,
     threads: usize,
     keep: &K,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
 ) -> Result<Walked, DiscoverError>
 where
     K: Fn(&str) -> bool + Sync,
 {
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(threads)
-        .build()
-        .map_err(|err| DiscoverError::Walk { path: root.to_path_buf(), message: err.to_string() })?;
+    let pool = walk_pool(threads).map_err(|message| DiscoverError::Walk { path: root.to_path_buf(), message })?;
 
     let global = ignore::gitignore::gitconfig_excludes_path();
     let trusted = memory.is_some_and(|memory| memory.begin(Context::new(ignore_case, [exclude.to_path_buf()].into_iter().chain(global.clone()))));
@@ -82,6 +87,7 @@ where
         global_matcher: OnceLock::new(),
         memory,
         sight,
+        on_file,
         found: Mutex::new(Walked::default()),
         failure: Mutex::new(None),
     };
@@ -109,10 +115,15 @@ where
             return self.replay(scope, dir, rel, listing, layers.as_ref(), trusted);
         }
 
-        let stamp = match fs::metadata(dir) {
-            Ok(meta) => Stamp::from_metadata(&meta),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return,
-            Err(err) => return self.fail(dir, &err),
+        let needs_stamp = self.memory.is_some() || self.sight.is_some();
+        let stamp = if needs_stamp {
+            match fs::metadata(dir) {
+                Ok(meta) => Stamp::from_metadata(&meta),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return,
+                Err(err) => return self.fail(dir, &err),
+            }
+        } else {
+            None
         };
 
         let stored = self.memory.filter(|_| trusted).zip(stamp).and_then(|(memory, stamp)| memory.listing(rel, &stamp));
@@ -190,6 +201,12 @@ where
             }
         }
 
+        if let Some(on_file) = self.on_file {
+            for file in &walked.files {
+                on_file(file);
+            }
+        }
+
         if !walked.files.is_empty() || !walked.modules.is_empty() {
             let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -225,24 +242,38 @@ where
         }
 
         let layers = if entries.iter().any(|entry| entry.file_name() == ".gitignore") {
-            // Stamped before it is read, as the directory is.
-            listing.rules = Some(Stamp::of(&dir.join(".gitignore")).unwrap_or_default());
+            if self.memory.is_some() || self.sight.is_some() {
+                // Stamped before it is read, as the directory is.
+                listing.rules = Some(Stamp::of(&dir.join(".gitignore")).unwrap_or_default());
+            }
 
             Some(layer(dir, parent))
         } else {
             parent
         };
 
+        let filter_early = self.memory.is_none();
+
         for entry in entries {
             let (Ok(kind), Some(name)) = (entry.file_type(), entry.file_name().to_str().map(str::to_owned)) else {
                 continue;
             };
 
-            if !(kind.is_dir() || kind.is_file()) || self.ignored(layers.as_deref(), &entry.path(), kind.is_dir()) {
+            let is_dir = kind.is_dir();
+
+            if !(is_dir || kind.is_file()) {
                 continue;
             }
 
-            if kind.is_dir() { listing.dirs.push(name) } else { listing.files.push(name) }
+            if !is_dir && filter_early && !self.filter.wants_filename(&name) {
+                continue;
+            }
+
+            if self.ignored(layers.as_deref(), &entry.path(), is_dir) {
+                continue;
+            }
+
+            if is_dir { listing.dirs.push(name) } else { listing.files.push(name) }
         }
 
         Some((listing, layers))

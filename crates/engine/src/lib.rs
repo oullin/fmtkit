@@ -10,7 +10,8 @@ mod type_aware_lane;
 mod write;
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::SystemTime;
 
@@ -178,27 +179,10 @@ impl Session {
         let can_defer_linter = cache_warm && config.lint.type_aware.is_none() && config.lint.rules.is_empty();
         let eager_linter = lints && self.linter.is_none() && !can_defer_linter && (!options.cache || options.scope.all || !options.scope.paths.is_empty());
 
-        // The stores and the linter do not depend on the file list, so they
-        // load while discovery opens the repository and walks the tree. When
-        // caching is disabled and the Go lane is selected, also overlap
-        // spawning the Go helper with discovery.
-        let (discovery, built, eager_helper) = thread::scope(|s| {
-            s.spawn(|| cache.load());
-
-            let linter = eager_linter.then(|| s.spawn(|| Linter::new(&config.lint)));
-            let helper = eager_go.then(|| s.spawn(|| Helper::spawn(options.go_helper.as_deref())));
-
-            if let Some(memory) = memory {
-                s.spawn(|| memory.load());
-            }
-
-            let discovery = fmtkit_discover::discover_with(&options.root, &options.scope, &config.files, memory.as_ref(), repository);
-
-            (discovery, linter.map(join), helper.map(join))
-        });
+        let (discovery, built, streamed_go) = discover_and_load(config, options, cache, memory.as_ref(), repository, eager_linter, eager_go);
 
         let discovery = discovery?;
-        let (go_files, script_files): (Vec<SourceFile>, Vec<SourceFile>) = discovery.files.iter().cloned().partition(|f| f.lang == Lang::Go);
+        let (go_files, mut script_files): (Vec<SourceFile>, Vec<SourceFile>) = discovery.files.iter().cloned().partition(|f| f.lang == Lang::Go);
 
         progress.start(discovery.files.len());
 
@@ -235,6 +219,10 @@ impl Session {
         };
 
         let (mut scripts, go, vet, types, to_check) = if script_files.is_empty() && go_files.is_empty() {
+            if let Some(Ok(streamed)) = streamed_go {
+                let _ = go_lane::collect_streamed(&Run { config, mode: options.mode, cache, linter: None, progress }, streamed);
+            }
+
             let vet = vet_for(config, options, cache, &discovery, &go_files);
 
             (Vec::new(), None, vet, None, Vec::new())
@@ -245,7 +233,14 @@ impl Session {
                 _ => self.pool.insert((jobs, rayon::ThreadPoolBuilder::new().num_threads(jobs).build().map_err(|e| EngineError::Pool(e.to_string()))?)),
             };
 
-            run_lanes(config, options, cache, linter_slot.as_ref(), progress, &discovery, &go_files, &script_files, eager_helper, pool)?
+            if !options.cache && script_files.len() > jobs {
+                // Schedule the largest scripts first on cold runs using the
+                // size hint already loaded from the git index (zero syscalls),
+                // so slow stragglers start at t=0.
+                script_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size));
+            }
+
+            run_lanes(config, options, cache, linter_slot.as_ref(), progress, &discovery, &go_files, &script_files, streamed_go, pool)?
         };
 
         if let Some(types) = types {
@@ -334,6 +329,51 @@ impl Stores {
     }
 }
 
+/// Overlap loading the outcome cache, directory memory, linter, and (when
+/// uncached with the Go lane selected) streaming discovered `.go` files into
+/// `fmtkit-go-helper` while discovery walks the tree.
+#[allow(clippy::type_complexity)]
+fn discover_and_load(
+    config: &Config,
+    options: &Options,
+    cache: &Cache,
+    memory: Option<&Memory>,
+    repository: &mut Repository,
+    eager_linter: bool,
+    eager_go: bool,
+) -> (Result<Discovery, fmtkit_discover::DiscoverError>, Option<Result<Linter, LintError>>, Option<Result<go_lane::Streamed, GoError>>) {
+    thread::scope(|s| {
+        s.spawn(|| cache.load());
+
+        let linter = eager_linter.then(|| s.spawn(|| Linter::new(&config.lint)));
+
+        if let Some(memory) = memory {
+            s.spawn(|| memory.load());
+        }
+
+        if eager_go {
+            let (go_tx, go_rx) = mpsc::channel::<SourceFile>();
+            let go_helper = options.go_helper.as_deref();
+            let mode = options.mode;
+            let feeder = s.spawn(move || go_lane::stream_from_channel(config, mode, go_helper, &go_rx));
+            let sink = |file: &SourceFile| {
+                if file.lang == Lang::Go {
+                    let _ = go_tx.send(file.clone());
+                }
+            };
+            let discovery = fmtkit_discover::discover_with_sink(&options.root, &options.scope, &config.files, memory, repository, Some(&sink));
+
+            drop(go_tx);
+
+            (discovery, linter.map(join), Some(join(feeder)))
+        } else {
+            let discovery = fmtkit_discover::discover_with(&options.root, &options.scope, &config.files, memory, repository);
+
+            (discovery, linter.map(join), None)
+        }
+    })
+}
+
 /// Format `source` as if it were the file at `path`, returning the new text.
 /// Nothing is read from or written to disk, and the cache is not used.
 pub fn format_text(config: &Config, root: &Path, path: &Path, source: &str, go_helper: Option<&Path>) -> Result<String, EngineError> {
@@ -372,7 +412,7 @@ fn run_lanes(
     discovery: &Discovery,
     go_files: &[SourceFile],
     script_files: &[SourceFile],
-    eager_helper: Option<Result<Helper, GoError>>,
+    streamed_go: Option<Result<go_lane::Streamed, GoError>>,
     pool: &rayon::ThreadPool,
 ) -> Result<LaneOutputs, EngineError> {
     let ready_linter = match linter_slot {
@@ -395,9 +435,43 @@ fn run_lanes(
 
     let (scripts, go, vet, types) = thread::scope(|s| {
         let vet = s.spawn(|| vet_for(config, options, cache, discovery, go_files));
-        let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, options.go_helper.as_deref(), eager_helper, go_files, pool)));
+        let go = (!go_files.is_empty()).then(|| {
+            s.spawn(|| match streamed_go {
+                Some(Ok(streamed)) => go_lane::collect_streamed(&state, streamed),
+                Some(Err(err)) => Err(err),
+                None => go_lane::process(&state, options.go_helper.as_deref(), None, go_files, pool),
+            })
+        });
         let types = tsrs.as_ref().filter(|_| beside).map(|tsrs| s.spawn(|| type_aware(tsrs)));
-        let scripts: Vec<FileOutcome> = pool.install(|| script_files.par_iter().filter_map(|file| script_lane::process(&state, file)).collect());
+        let scripts: Vec<FileOutcome> = if script_files.is_empty() {
+            Vec::new()
+        } else {
+            let next = AtomicUsize::new(0);
+            let workers = pool.current_num_threads().min(script_files.len());
+
+            pool.install(|| {
+                (0..workers)
+                    .into_par_iter()
+                    .flat_map_iter(|_| {
+                        let mut local = Vec::new();
+
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+
+                            if idx >= script_files.len() {
+                                break;
+                            }
+
+                            if let Some(outcome) = script_lane::process(&state, &script_files[idx]) {
+                                local.push(outcome);
+                            }
+                        }
+
+                        local
+                    })
+                    .collect()
+            })
+        };
 
         (scripts, go.map(join), join(vet), types.map(join))
     });

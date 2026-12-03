@@ -253,12 +253,19 @@ impl<'r> Round<'r> {
     }
 }
 
+enum FusedOutcome {
+    Unchanged,
+    Changed { output: String, last_step: Step, steps: Vec<&'static str> },
+    Fallback,
+}
+
 impl Round<'_> {
     /// Execute `schedule` over `source`. When `converge` is true, repeat on
     /// changed outputs up to [`EXTRA_ROUNDS`] extra rounds without re-parsing
     /// at round boundaries. When `verify_each_step` is false, the structural
     /// fingerprint is verified once on convergence and falls back to per-step
     /// verification only on a mismatch (so the exact failing step is reported).
+    #[allow(clippy::too_many_lines)]
     fn execute(&self, allocator: &mut Allocator, source: &str, converge: bool, verify_each_step: bool) -> Result<Formatted, TsError> {
         let Self { rel, source_type, score, schedule, .. } = *self;
         let mut text = source.to_owned();
@@ -270,8 +277,45 @@ impl Round<'_> {
         let mut last: Option<Step> = None;
         let mut expected: Option<u64> = None;
         let mut input_complexity = None;
+        let mut body_wrap_settled = false;
+        let mut skip_parse_for_format = false;
 
         'parse: loop {
+            if skip_parse_for_format {
+                skip_parse_for_format = false;
+                allocator.reset();
+
+                cursor.runs += 1;
+
+                let output = match self.run_format_direct(allocator, &text) {
+                    Ok(output) => output,
+                    Err(err) => {
+                        if !verify_each_step && last.is_some() {
+                            return self.execute(allocator, source, converge, true);
+                        }
+
+                        return Err(err);
+                    }
+                };
+
+                if output != text {
+                    if round_start.is_none() {
+                        round_start = Some(text.clone());
+                    }
+
+                    text = output;
+                    last = Some(Step::Format);
+
+                    if !round_applied.contains(&Step::Format.name()) {
+                        round_applied.push(Step::Format.name());
+                    }
+
+                    continue 'parse;
+                }
+
+                cursor = Cursor { stage: cursor.stage + 1, runs: 0 };
+            }
+
             allocator.reset();
 
             let program = match parse(allocator, &text, source_type) {
@@ -305,10 +349,62 @@ impl Round<'_> {
                         continue;
                     }
 
-                    if stage.step == Step::Format && self.can_skip_format(converge, extra_rounds, &round_applied, &all_applied, last, &text, program) {
-                        cursor = Cursor { stage: schedule.len(), runs: 0 };
+                    if stage.step == Step::Pass(Pass::BodyWrap) && body_wrap_settled {
+                        cursor = Cursor { stage: cursor.stage + 1, runs: 0 };
 
-                        break;
+                        continue;
+                    }
+
+                    if stage.step == Step::Format {
+                        if round_start.as_deref().is_some_and(|start| start == text) {
+                            round_applied.clear();
+                        }
+
+                        if self.can_skip_format(converge, extra_rounds, &round_applied, &all_applied, last, &text, program) {
+                            cursor = Cursor { stage: schedule.len(), runs: 0 };
+
+                            break;
+                        }
+                    }
+
+                    // BlankLine (inserts `\n` between statements) and ObjectItems (inserts `\n`
+                    // inside `{ ... }` literals) operate on disjoint byte positions, so when
+                    // they are adjacent before `Format` we can compute both on the same AST and
+                    // skip the intermediate re-parse.
+                    if !verify_each_step
+                        && stage.step == Step::Pass(Pass::BlankLine)
+                        && stage.budget == 1
+                        && schedule.get(cursor.stage + 1).is_some_and(|s| s.step == Step::Pass(Pass::ObjectItems) && s.budget == 1)
+                    {
+                        match self.run_fused_blank_and_objects(&text, program) {
+                            FusedOutcome::Unchanged => {
+                                cursor = Cursor { stage: cursor.stage + 2, runs: 0 };
+
+                                continue;
+                            }
+                            FusedOutcome::Changed { output, last_step, steps } => {
+                                if expected.is_none() {
+                                    expected = Some(fingerprint(&text, program));
+                                }
+
+                                if round_start.is_none() {
+                                    round_start = Some(text.clone());
+                                }
+
+                                for name in steps {
+                                    if !round_applied.contains(&name) {
+                                        round_applied.push(name);
+                                    }
+                                }
+
+                                next = Some(output);
+                                last = Some(last_step);
+                                cursor = Cursor { stage: cursor.stage + 2, runs: 0 };
+
+                                break;
+                            }
+                            FusedOutcome::Fallback => {}
+                        }
                     }
 
                     cursor.runs += 1;
@@ -334,12 +430,30 @@ impl Round<'_> {
 
                             break;
                         }
-                        _ => cursor = Cursor { stage: cursor.stage + 1, runs: 0 },
+                        _ => {
+                            if stage.step == Step::Pass(Pass::BodyWrap) {
+                                body_wrap_settled = true;
+                            }
+
+                            cursor = Cursor { stage: cursor.stage + 1, runs: 0 };
+                        }
                     }
                 }
 
                 if let Some(next) = next {
                     text = next;
+
+                    // When the next stage is `Format` (`oxfmt`) and `text` has no `\r`,
+                    // `oxfmt` parses `text` itself without needing our `Program`.
+                    let returning_to_round_start = converge && extra_rounds > 0 && round_start.as_deref() == Some(text.as_str());
+
+                    if !verify_each_step
+                        && schedule.get(cursor.stage).is_some_and(|s| s.step == Step::Format)
+                        && !text.contains('\r')
+                        && !returning_to_round_start
+                    {
+                        skip_parse_for_format = true;
+                    }
 
                     continue 'parse;
                 }
@@ -385,6 +499,44 @@ impl Round<'_> {
                 cursor = Cursor { stage: 0, runs: 0 };
             }
         }
+    }
+
+    fn run_fused_blank_and_objects(&self, text: &str, program: &Program<'_>) -> FusedOutcome {
+        let blank_edits = Pass::BlankLine.edits(text, program, self.declaration);
+        let obj_edits = Pass::ObjectItems.edits(text, program, self.declaration);
+
+        match (blank_edits.is_empty(), obj_edits.is_empty()) {
+            (true, true) => FusedOutcome::Unchanged,
+            (false, false) => {
+                let mut combined = blank_edits;
+
+                combined.extend(obj_edits);
+                combined.normalize(text);
+
+                match combined.apply(text) {
+                    Ok(output) if output != text => FusedOutcome::Changed {
+                        output,
+                        last_step: Step::Pass(Pass::ObjectItems),
+                        steps: vec![Pass::BlankLine.name(), Pass::ObjectItems.name()],
+                    },
+                    _ => FusedOutcome::Fallback,
+                }
+            }
+            (false, true) => match blank_edits.apply(text) {
+                Ok(output) if output != text => FusedOutcome::Changed { output, last_step: Step::Pass(Pass::BlankLine), steps: vec![Pass::BlankLine.name()] },
+                _ => FusedOutcome::Fallback,
+            },
+            (true, false) => match obj_edits.apply(text) {
+                Ok(output) if output != text => {
+                    FusedOutcome::Changed { output, last_step: Step::Pass(Pass::ObjectItems), steps: vec![Pass::ObjectItems.name()] }
+                }
+                _ => FusedOutcome::Fallback,
+            },
+        }
+    }
+
+    fn run_format_direct(&self, allocator: &Allocator, text: &str) -> Result<String, TsError> {
+        format(allocator, text, self.source_type, self.js_options.clone(), &self.services).map_err(|message| invariant(Step::Format, message))
     }
 
     /// Skip a second `oxfmt` pass once Round 1 already settled on `oxfmt`

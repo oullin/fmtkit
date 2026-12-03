@@ -68,6 +68,12 @@ pub fn format_embedded(lang: Lang, source: &str, options: &TsFormat) -> Result<S
     format_source("", lang, source, options, false).map(|f| f.output)
 }
 
+/// Like [`format_embedded`], using [`format_source_for_check`] to skip
+/// redundant follow-up `oxfmt` convergence passes in check mode.
+pub fn format_embedded_for_check(lang: Lang, source: &str, options: &TsFormat) -> Result<String, TsError> {
+    format_source_for_check("", lang, source, options, false).map(|f| f.output)
+}
+
 /// Complexity scores for every function in `source` without formatting it.
 pub fn score(rel: &str, lang: Lang, source: &str) -> Result<Vec<ComplexityScore>, TsError> {
     with_program(rel, lang, source, |program| complexity::score_program(rel, program, source))

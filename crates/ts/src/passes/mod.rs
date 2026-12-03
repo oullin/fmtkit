@@ -49,13 +49,43 @@ impl Pass {
         let mut edits = match self {
             Self::DrizzleQuery | Self::ExpandedCall if declaration => return EditSet::new(),
             Self::BodyWrap => body_wrap::edits(text, program),
-            Self::ClassReorder => class_reorder::edits(text, program),
+            Self::ClassReorder => {
+                if !text.contains("class") {
+                    return EditSet::new();
+                }
+
+                class_reorder::edits(text, program)
+            }
             Self::DeclarationReorder => declaration_reorder::edits(text, program),
             Self::BlankLine => blank_line::edits(text, program),
-            Self::FluentChain => fluent_chain::edits(text, program),
-            Self::DrizzleQuery => drizzle::edits(text, program),
-            Self::ExpandedCall => expanded_call::edits(text, program),
-            Self::ObjectItems => object_items::edits(text, program),
+            Self::FluentChain => {
+                if !text.contains('.') || !text.contains('(') {
+                    return EditSet::new();
+                }
+
+                fluent_chain::edits(text, program)
+            }
+            Self::DrizzleQuery => {
+                if !text.contains('.') || !text.contains('(') {
+                    return EditSet::new();
+                }
+
+                drizzle::edits(text, program)
+            }
+            Self::ExpandedCall => {
+                if !text.contains('(') {
+                    return EditSet::new();
+                }
+
+                expanded_call::edits(text, program)
+            }
+            Self::ObjectItems => {
+                if !text.contains('{') {
+                    return EditSet::new();
+                }
+
+                object_items::edits(text, program)
+            }
         };
 
         edits.normalize(text);

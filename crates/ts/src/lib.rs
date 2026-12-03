@@ -15,7 +15,6 @@ mod syntax;
 
 use fmtkit_config::TsFormat;
 use fmtkit_core::{ComplexityScore, Lang};
-use oxc_allocator::Allocator;
 use oxc_ast::ast::Program;
 use oxc_span::SourceType;
 
@@ -68,10 +67,13 @@ pub fn validate(rel: &str, lang: Lang, source: &str) -> Result<(), TsError> {
 }
 
 fn with_program<T>(rel: &str, lang: Lang, source: &str, f: impl FnOnce(&Program<'_>) -> T) -> Result<T, TsError> {
-    let allocator = Allocator::default();
-    let program = syntax::parse(&allocator, source, source_type(lang, rel)?).map_err(|failure| pipeline::syntax_error(source, failure))?;
+    let source_type = source_type(lang, rel)?;
 
-    Ok(f(program))
+    pipeline::with_allocator(|allocator| {
+        let program = syntax::parse(allocator, source, source_type).map_err(|failure| pipeline::syntax_error(source, failure))?;
+
+        Ok(f(program))
+    })
 }
 
 fn source_type(lang: Lang, rel: &str) -> Result<SourceType, TsError> {

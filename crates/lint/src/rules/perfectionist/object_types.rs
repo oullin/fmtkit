@@ -71,6 +71,10 @@ impl Rule for SortObjectTypes {
         if self.interfaces { "perfectionist/sort-interfaces" } else { "perfectionist/sort-object-types" }
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         if self.interfaces { Some(&[AstType::TSInterfaceDeclaration]) } else { Some(&[AstType::TSTypeLiteral]) }
     }

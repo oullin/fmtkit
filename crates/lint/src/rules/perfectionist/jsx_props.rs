@@ -58,6 +58,10 @@ impl Rule for SortJsxProps {
         "perfectionist/sort-jsx-props"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         Some(&[AstType::JSXElement])
     }

@@ -85,6 +85,10 @@ impl Rule for NoOnlyTests {
         Self::NAME
     }
 
+    fn is_fixable(&self) -> bool {
+        self.fix
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         Some(&[AstType::IdentifierName, AstType::IdentifierReference, AstType::BindingIdentifier, AstType::LabelIdentifier])
     }

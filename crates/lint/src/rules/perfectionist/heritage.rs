@@ -59,6 +59,10 @@ impl Rule for SortHeritageClauses {
         "perfectionist/sort-heritage-clauses"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         Some(&[AstType::TSInterfaceDeclaration, AstType::Class])
     }

@@ -65,6 +65,10 @@ impl Rule for SortEnums {
         "perfectionist/sort-enums"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         Some(&[AstType::TSEnumDeclaration])
     }

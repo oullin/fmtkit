@@ -12,11 +12,13 @@ pub mod type_aware;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use ignore::gitignore::Gitignore;
 use oxc_allocator::Allocator;
 use oxc_linter::ConfigStore;
 use oxc_span::SourceType;
+use serde_json::{Map, Value};
 
 use fmtkit_core::{Diagnostic, EditSet, Lang, LineIndex};
 
@@ -61,6 +63,8 @@ pub struct TypeAwareLint {
 pub struct Linter {
     check: oxc_linter::Linter,
     fix: oxc_linter::Linter,
+    fix_rc: Map<String, Value>,
+    fix_only: OnceLock<Option<oxc_linter::Linter>>,
     natives: oxc_bridge::Natives,
     ignore: Option<Gitignore>,
     /// Resolves the type-aware rules of each file, overrides applied; `None`
@@ -84,7 +88,21 @@ impl Linter {
         let (check, fix) = oxc_bridge::linters(built.store, built.unused_directives);
         let ignore = ignore_matcher(&config.ignore)?;
 
-        Ok(Self { check, fix, natives: built.natives, ignore, type_store: built.type_store, type_aware: built.type_aware, tsrs: config.tsrs.clone() })
+        Ok(Self {
+            check,
+            fix,
+            fix_rc: built.fix_rc,
+            fix_only: OnceLock::new(),
+            natives: built.natives,
+            ignore,
+            type_store: built.type_store,
+            type_aware: built.type_aware,
+            tsrs: config.tsrs.clone(),
+        })
+    }
+
+    fn fix_only_linter(&self) -> &oxc_linter::Linter {
+        self.fix_only.get_or_init(|| oxc_bridge::fix_only_linter(&self.fix_rc)).as_ref().unwrap_or(&self.fix)
     }
 
     /// The type-aware rules that are on for some file, sorted. When there are
@@ -223,12 +241,12 @@ impl Linter {
             let type_checked = self.type_checks(rel, lang);
 
             if !fix {
-                let pass = oxc_bridge::run(&self.check, &self.natives, allocator, rel, lang, source, false, type_checked);
+                let pass = oxc_bridge::run(&self.check, &self.natives, allocator, rel, lang, source, false, type_checked, true);
 
                 return Linted { fixed: None, diagnostics: sorted(pass.diagnostics) };
             }
 
-            let mut pass = oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, source, true, type_checked);
+            let mut pass = oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, source, true, type_checked, true);
 
             if pass.syntax_error || pass.fixes.is_empty() {
                 return Linted { fixed: None, diagnostics: sorted(pass.diagnostics) };
@@ -236,8 +254,9 @@ impl Linter {
 
             let initial = report_original.then(|| std::mem::take(&mut pass.diagnostics));
             let mut text = source.to_owned();
+            let mut need_final_check = false;
 
-            for _ in 0..MAX_FIX_ROUNDS {
+            for round in 0..MAX_FIX_ROUNDS {
                 if pass.syntax_error || pass.fixes.is_empty() {
                     break;
                 }
@@ -246,7 +265,14 @@ impl Linter {
 
                 allocator.reset();
 
-                let relinted = oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, &next, true, type_checked);
+                let can_narrow = self.natives.unused_directives.is_none() || !next.contains("-disable");
+                let narrow = can_narrow && (report_original || round >= 1);
+                let relinted = if narrow {
+                    need_final_check = !report_original;
+                    oxc_bridge::run(self.fix_only_linter(), &self.natives, allocator, rel, lang, &next, true, type_checked, false)
+                } else {
+                    oxc_bridge::run(&self.fix, &self.natives, allocator, rel, lang, &next, true, type_checked, true)
+                };
 
                 // A fix that breaks the parse is discarded along with the rest of its round.
                 if relinted.syntax_error {
@@ -258,10 +284,18 @@ impl Linter {
                 pass = relinted;
             }
 
-            // The last round's fixes are not applied, and a pass with fixes enabled
-            // reports exactly what a check would, so its diagnostics stand.
             let fixed = (text != source).then_some(text);
-            let diagnostics = initial.unwrap_or(pass.diagnostics);
+            let diagnostics = if let Some(initial) = initial {
+                initial
+            } else if need_final_check {
+                allocator.reset();
+
+                let final_text = fixed.as_deref().unwrap_or(source);
+
+                oxc_bridge::run(&self.check, &self.natives, allocator, rel, lang, final_text, false, type_checked, true).diagnostics
+            } else {
+                pass.diagnostics
+            };
 
             Linted { fixed, diagnostics: sorted(diagnostics) }
         })

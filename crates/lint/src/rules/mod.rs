@@ -97,6 +97,11 @@ pub trait Rule: Send + Sync {
         None
     }
 
+    /// Whether this rule can ever emit a safe autofix.
+    fn is_fixable(&self) -> bool {
+        false
+    }
+
     /// Called for every node in source order.
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let _ = (node, ctx);
@@ -157,25 +162,41 @@ pub fn registry() -> impl Iterator<Item = (&'static str, Factory)> {
 
 /// Precomputed AST-type dispatch table for a configured set of native rules.
 pub struct Dispatch {
+    active: Vec<u16>,
     by_type: Box<[Vec<u16>; 256]>,
     has_node_rules: bool,
 }
 
 impl Default for Dispatch {
     fn default() -> Self {
-        Self { by_type: Box::new(std::array::from_fn(|_| Vec::new())), has_node_rules: false }
+        Self { active: Vec::new(), by_type: Box::new(std::array::from_fn(|_| Vec::new())), has_node_rules: false }
     }
 }
 
 impl Dispatch {
     pub fn build(rules: &[Box<dyn Rule>]) -> Self {
+        Self::build_filtered(rules, |_| true)
+    }
+
+    pub fn build_fixable(rules: &[Box<dyn Rule>]) -> Self {
+        Self::build_filtered(rules, |rule| rule.is_fixable())
+    }
+
+    fn build_filtered(rules: &[Box<dyn Rule>], include: impl Fn(&dyn Rule) -> bool) -> Self {
+        let mut active = Vec::new();
         let mut by_type: Box<[Vec<u16>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
         let mut has_node_rules = false;
 
         for (index, rule) in rules.iter().enumerate() {
+            if !include(rule.as_ref()) {
+                continue;
+            }
+
             let Ok(idx) = u16::try_from(index) else {
                 continue;
             };
+
+            active.push(idx);
 
             match rule.handles() {
                 Some(&[]) => {}
@@ -200,20 +221,22 @@ impl Dispatch {
             }
         }
 
-        Self { by_type, has_node_rules }
+        Self { active, by_type, has_node_rules }
     }
 }
 
 /// Run `rules` over one file using a precomputed [`Dispatch`] table.
 pub fn run_all_dispatched(rules: &[Box<dyn Rule>], dispatch: &Dispatch, semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
-    if rules.is_empty() {
+    if dispatch.active.is_empty() {
         return Vec::new();
     }
 
     let mut findings = Vec::new();
     let mut ctx = Context::new(semantic, rel, &mut findings);
 
-    for rule in rules {
+    for &idx in &dispatch.active {
+        let rule = &rules[usize::from(idx)];
+
         ctx.enter(rule.name());
         rule.run_once(&mut ctx);
     }

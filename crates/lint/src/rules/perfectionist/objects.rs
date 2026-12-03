@@ -99,6 +99,10 @@ impl Rule for SortObjects {
         "perfectionist/sort-objects"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn handles(&self) -> Option<&'static [AstType]> {
         Some(&[AstType::ObjectExpression, AstType::ObjectPattern, AstType::ObjectAssignmentTarget])
     }

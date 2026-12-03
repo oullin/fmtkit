@@ -427,6 +427,29 @@ impl Shared {
         let _ = lock(&self.child).kill();
     }
 
+    /// If the helper has already exited with a non-zero status or signal,
+    /// describe it; otherwise return `None` without killing it.
+    fn crashed_message(&self, stderr_done: &Receiver<()>) -> Option<String> {
+        let mut status = None;
+
+        for _ in 0..25 {
+            match lock(&self.child).try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+
+        let status = status.filter(|exited| !exited.success())?;
+        let _ = stderr_done.recv_timeout(Duration::from_millis(500));
+
+        Some(with_stderr(&format!("exited with {status}"), self))
+    }
+
     /// Describe how the helper ended: wait briefly for it to exit by itself,
     /// then kill it, so the message carries its real exit status when it has one.
     fn exit_message(&self, stderr_done: &Receiver<()>) -> String {
@@ -539,6 +562,16 @@ fn serve_replies(reader: &mut impl Read, shared: &Shared, stderr_done: &Receiver
 /// Classify the end of the reply stream.
 fn ended(result: Result<(), ReadError>, shared: &Shared, stderr_done: &Receiver<()>) -> Failure {
     match result {
+        Err(ReadError::Malformed(e)) if e.is_truncated() => {
+            if shared.closing.load(Ordering::SeqCst) {
+                return Failure::Closed;
+            }
+
+            match shared.crashed_message(stderr_done) {
+                Some(message) => Failure::Crashed(message),
+                None => Failure::Protocol(e.to_string()),
+            }
+        }
         Err(ReadError::Malformed(e)) => Failure::Protocol(e.to_string()),
         _ if shared.closing.load(Ordering::SeqCst) => Failure::Closed,
         Ok(()) => Failure::Crashed(shared.exit_message(stderr_done)),

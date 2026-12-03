@@ -110,6 +110,13 @@ pub struct Frame {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError(String);
 
+impl DecodeError {
+    /// Whether decoding stopped because the stream ended mid-frame.
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.0.starts_with("truncated ")
+    }
+}
+
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

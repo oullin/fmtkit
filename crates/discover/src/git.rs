@@ -1,11 +1,14 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
+use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::SystemTime;
+
+use rustc_hash::{FxHashMap, FxHasher};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::diff::index::ChangeRef;
@@ -113,21 +116,90 @@ pub(crate) fn all(repository: &mut Repository, root: &Path, filter: &Arc<Filter>
 
 /// The index's regular files, each flagged once a walk passes it.
 struct Tracked<'i> {
-    files: HashMap<String, (&'i str, AtomicBool)>,
+    entries: Vec<(&'i str, AtomicBool)>,
+    lookup: TrackedLookup<'i>,
     ignore_case: bool,
+}
+
+enum TrackedLookup<'i> {
+    Exact(FxHashMap<&'i str, usize>),
+    IgnoreCase { primary: FxHashMap<u64, usize>, overflow: Vec<(u64, usize)> },
+}
+
+fn ascii_fold_hash(text: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+
+    for byte in text.bytes() {
+        hasher.write_u8(byte.to_ascii_lowercase());
+    }
+
+    hasher.finish()
 }
 
 impl<'i> Tracked<'i> {
     fn new(index: &'i gix::index::State, ignore_case: bool) -> Self {
-        let files = index
-            .entries()
-            .iter()
-            .filter(|entry| is_file(entry.mode))
-            .filter_map(|entry| entry.path(index).to_str().ok())
-            .map(|rel| (if ignore_case { rel.to_ascii_lowercase() } else { rel.to_owned() }, (rel, AtomicBool::new(false))))
-            .collect();
+        let cap = index.entries().len();
+        let mut entries: Vec<(&'i str, AtomicBool)> = Vec::with_capacity(cap);
 
-        Self { files, ignore_case }
+        if ignore_case {
+            let mut primary: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
+            let mut overflow: Vec<(u64, usize)> = Vec::new();
+
+            for entry in index.entries() {
+                if !is_file(entry.mode) {
+                    continue;
+                }
+
+                let Ok(rel) = entry.path(index).to_str() else {
+                    continue;
+                };
+
+                let hash = ascii_fold_hash(rel);
+
+                if let Some(&existing) = primary.get(&hash) {
+                    if entries[existing].0.eq_ignore_ascii_case(rel) {
+                        continue;
+                    }
+
+                    if overflow.iter().any(|&(h, idx)| h == hash && entries[idx].0.eq_ignore_ascii_case(rel)) {
+                        continue;
+                    }
+
+                    let idx = entries.len();
+
+                    entries.push((rel, AtomicBool::new(false)));
+                    overflow.push((hash, idx));
+                } else {
+                    let idx = entries.len();
+
+                    entries.push((rel, AtomicBool::new(false)));
+                    primary.insert(hash, idx);
+                }
+            }
+
+            Self { entries, lookup: TrackedLookup::IgnoreCase { primary, overflow }, ignore_case }
+        } else {
+            let mut exact = FxHashMap::with_capacity_and_hasher(cap, rustc_hash::FxBuildHasher);
+
+            for entry in index.entries() {
+                if !is_file(entry.mode) {
+                    continue;
+                }
+
+                let Ok(rel) = entry.path(index).to_str() else {
+                    continue;
+                };
+
+                if let std::collections::hash_map::Entry::Vacant(slot) = exact.entry(rel) {
+                    let idx = entries.len();
+
+                    entries.push((rel, AtomicBool::new(false)));
+                    slot.insert(idx);
+                }
+            }
+
+            Self { entries, lookup: TrackedLookup::Exact(exact), ignore_case }
+        }
     }
 
     /// Flag `rel` as passed; whether it is tracked.
@@ -140,11 +212,23 @@ impl<'i> Tracked<'i> {
     }
 
     fn get(&self, rel: &str) -> Option<&(&'i str, AtomicBool)> {
-        if self.ignore_case { self.files.get(&rel.to_ascii_lowercase()) } else { self.files.get(rel) }
+        match &self.lookup {
+            TrackedLookup::Exact(map) => map.get(rel).map(|&idx| &self.entries[idx]),
+            TrackedLookup::IgnoreCase { primary, overflow } => {
+                let hash = ascii_fold_hash(rel);
+                let &idx = primary.get(&hash)?;
+
+                if self.entries[idx].0.eq_ignore_ascii_case(rel) {
+                    return Some(&self.entries[idx]);
+                }
+
+                overflow.iter().find(|&&(h, i)| h == hash && self.entries[i].0.eq_ignore_ascii_case(rel)).map(|&(_, i)| &self.entries[i])
+            }
+        }
     }
 
     fn unvisited(&self) -> impl Iterator<Item = &'i str> {
-        self.files.values().filter(|(_, visited)| !visited.load(Ordering::Relaxed)).map(|(rel, _)| *rel)
+        self.entries.iter().filter(|(_, visited)| !visited.load(Ordering::Relaxed)).map(|(rel, _)| *rel)
     }
 }
 

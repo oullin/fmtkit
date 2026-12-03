@@ -685,6 +685,7 @@ dependencies = [
  "kqueue",
  "postcard",
  "rayon",
+ "rustc-hash",
  "rustix",
  "serde",
  "tempfile",

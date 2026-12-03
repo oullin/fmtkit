@@ -44,7 +44,14 @@ fn process_inner(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
     }
 
     let score = file.lang.is_scorable() && !is_test_file(&file.abs) && !is_declaration(&file.abs);
-    let processed = match transform(run.config, run.linter, run.mode, &file.rel, file.lang, &source, score) {
+    let linter = match run.linter.filter(|_| file.lang.is_lintable()) {
+        Some(slot) => match slot.get() {
+            Ok(linter) => Some(linter),
+            Err(message) => return Some(FileOutcome::failed(&file.rel, Some(file.lang), message)),
+        },
+        None => None,
+    };
+    let processed = match transform(run.config, linter, run.mode, &file.rel, file.lang, &source, score) {
         Ok(processed) => processed,
         Err(message) => return Some(FileOutcome::failed(&file.rel, Some(file.lang), message)),
     };
@@ -83,7 +90,7 @@ fn transform(config: &Config, linter: Option<&Linter>, mode: Mode, rel: &str, la
     let linter = linter.filter(|l| lang.is_lintable() && !l.ignores(rel));
     let mut applied = Vec::new();
     let mut outcome = FileOutcome::new(rel, Some(lang));
-    let mut linted = linter.map(|l| l.lint(rel, lang, source, true));
+    let mut linted = linter.map(|l| l.lint_for(rel, lang, source, true, mode == Mode::Check));
     let fixed = linted.as_mut().and_then(|l| l.fixed.take());
 
     if fixed.is_some() {
@@ -114,9 +121,7 @@ fn transform(config: &Config, linter: Option<&Linter>, mode: Mode, rel: &str, la
     };
 
     if let (Some(linter), Some(linted)) = (linter, linted) {
-        outcome.lint = if mode == Mode::Check && fixed.is_some() {
-            linter.lint(rel, lang, source, false).diagnostics
-        } else if mode == Mode::Check || linted.diagnostics.is_empty() || output == input {
+        outcome.lint = if mode == Mode::Check || linted.diagnostics.is_empty() || output == input {
             linted.diagnostics
         } else {
             // The formatter moved what is left to report.

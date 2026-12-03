@@ -10,6 +10,7 @@ mod type_aware_lane;
 mod write;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::SystemTime;
 
@@ -65,12 +66,27 @@ pub struct Options {
     pub go_helper: Option<PathBuf>,
 }
 
+/// Either a ready linter or one built on the first cache miss.
+pub(crate) enum LinterSlot<'a> {
+    Ready(&'a Linter),
+    Lazy { config: &'a fmtkit_config::Lint, cell: Box<OnceLock<Result<Linter, LintError>>> },
+}
+
+impl LinterSlot<'_> {
+    pub(crate) fn get(&self) -> Result<&Linter, String> {
+        match self {
+            Self::Ready(linter) => Ok(linter),
+            Self::Lazy { config, cell } => cell.get_or_init(|| Linter::new(config)).as_ref().map_err(ToString::to_string),
+        }
+    }
+}
+
 /// Shared, read-only state for one run.
 pub(crate) struct Run<'a> {
     pub config: &'a Config,
     pub mode: Mode,
     pub cache: &'a Cache,
-    pub linter: Option<&'a Linter>,
+    pub linter: Option<&'a LinterSlot<'a>>,
     pub progress: &'a Progress,
 }
 
@@ -117,7 +133,9 @@ impl Session {
     /// Run fmtkit over the files `options.scope` selects.
     pub fn run(&mut self, config: &Config, options: &Options, progress: &Progress) -> Result<Report, EngineError> {
         let config_hash = config.hash();
-        let lints = selected_lanes(&options.scope).contains(&Lane::Ts);
+        let selected = selected_lanes(&options.scope);
+        let lints = selected.contains(&Lane::Ts);
+        let eager_go = !options.cache && selected.contains(&Lane::Go) && options.root.join("go.mod").is_file();
 
         if self.linter.as_ref().is_some_and(|(built_for, _)| *built_for != config_hash) {
             self.linter = None;
@@ -156,13 +174,19 @@ impl Session {
         repository.next_run(now);
 
         let Stores { cache, memory, .. } = &*stores;
+        let cache_warm = options.cache && cache.path().is_some_and(Path::exists);
+        let can_defer_linter = cache_warm && config.lint.type_aware.is_none() && config.lint.rules.is_empty();
+        let eager_linter = lints && self.linter.is_none() && !can_defer_linter && (!options.cache || options.scope.all || !options.scope.paths.is_empty());
 
         // The stores and the linter do not depend on the file list, so they
-        // load while discovery opens the repository and walks the tree.
-        let (discovery, built) = thread::scope(|s| {
+        // load while discovery opens the repository and walks the tree. When
+        // caching is disabled and the Go lane is selected, also overlap
+        // spawning the Go helper with discovery.
+        let (discovery, built, eager_helper) = thread::scope(|s| {
             s.spawn(|| cache.load());
 
-            let linter = (lints && self.linter.is_none()).then(|| s.spawn(|| Linter::new(&config.lint)));
+            let linter = eager_linter.then(|| s.spawn(|| Linter::new(&config.lint)));
+            let helper = eager_go.then(|| s.spawn(|| Helper::spawn(options.go_helper.as_deref())));
 
             if let Some(memory) = memory {
                 s.spawn(|| memory.load());
@@ -170,7 +194,7 @@ impl Session {
 
             let discovery = fmtkit_discover::discover_with(&options.root, &options.scope, &config.files, memory.as_ref(), repository);
 
-            (discovery, linter.map(join))
+            (discovery, linter.map(join), helper.map(join))
         });
 
         let discovery = discovery?;
@@ -190,7 +214,9 @@ impl Session {
             None => None,
         };
 
-        if script_files.iter().any(|f| f.lang.is_lintable()) && self.linter.is_none() {
+        let has_lintable = script_files.iter().any(|f| f.lang.is_lintable());
+
+        if has_lintable && self.linter.is_none() && !can_defer_linter {
             self.linter = Some((
                 config_hash,
                 match failed {
@@ -200,42 +226,36 @@ impl Session {
             ));
         }
 
-        let jobs = options.jobs.max(1);
-
-        let (_, pool) = match self.pool.take() {
-            Some((threads, pool)) if threads == jobs => self.pool.insert((threads, pool)),
-            _ => self.pool.insert((jobs, rayon::ThreadPoolBuilder::new().num_threads(jobs).build().map_err(|e| EngineError::Pool(e.to_string()))?)),
-        };
-        let pool = &*pool;
-
-        let linter = self.linter.as_ref().map(|(_, linter)| linter).filter(|_| script_files.iter().any(|f| f.lang.is_lintable()));
-        let state = Run { config, mode: options.mode, cache, linter, progress };
-        let to_check = type_aware_lane::files(linter, &script_files);
-
-        // A run that needs tsrs and cannot find it stops before writing anything.
-        let tsrs = match linter.filter(|_| !to_check.is_empty()) {
-            Some(linter) => Some((linter, linter.locate_tsrs(&options.root)?)),
-            None => None,
+        let linter_slot = if !has_lintable {
+            None
+        } else if let Some((_, linter)) = &self.linter {
+            Some(LinterSlot::Ready(linter))
+        } else {
+            Some(LinterSlot::Lazy { config: &config.lint, cell: Box::new(OnceLock::new()) })
         };
 
-        // tsrs reads the files from disk: in check mode, which writes
-        // nothing, it runs beside the other lanes; in format mode, after them.
-        let beside = options.mode == Mode::Check;
-        let type_aware = |(linter, tsrs): &(&Linter, PathBuf)| type_aware_lane::run(&options.root, linter, tsrs, &to_check);
+        let (mut scripts, go, vet, types, to_check) = if script_files.is_empty() && go_files.is_empty() {
+            let vet = vet_for(config, options, cache, &discovery, &go_files);
 
-        let (mut scripts, go, vet, types) = thread::scope(|s| {
-            let vet = s.spawn(|| vet_for(config, options, cache, &discovery, &go_files));
-            let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, options.go_helper.as_deref(), &go_files, pool)));
-            let types = tsrs.as_ref().filter(|_| beside).map(|tsrs| s.spawn(|| type_aware(tsrs)));
-            let scripts: Vec<FileOutcome> = pool.install(|| script_files.par_iter().filter_map(|file| script_lane::process(&state, file)).collect());
+            (Vec::new(), None, vet, None, Vec::new())
+        } else {
+            let jobs = options.jobs.max(1);
+            let (_, pool) = match self.pool.take() {
+                Some((threads, pool)) if threads == jobs => self.pool.insert((threads, pool)),
+                _ => self.pool.insert((jobs, rayon::ThreadPoolBuilder::new().num_threads(jobs).build().map_err(|e| EngineError::Pool(e.to_string()))?)),
+            };
 
-            (scripts, go.map(join), join(vet), types.map(join))
-        });
-
-        let types = types.or_else(|| tsrs.as_ref().map(type_aware));
+            run_lanes(config, options, cache, linter_slot.as_ref(), progress, &discovery, &go_files, &script_files, eager_helper, pool)?
+        };
 
         if let Some(types) = types {
             type_aware_lane::merge(&mut scripts, &to_check, types?);
+        }
+
+        if let Some(LinterSlot::Lazy { cell, .. }) = linter_slot
+            && let Some(Ok(linter)) = cell.into_inner()
+        {
+            self.linter = Some((config_hash, linter));
         }
 
         let go = go.transpose()?.unwrap_or_default();
@@ -339,6 +359,54 @@ pub fn format_text(config: &Config, root: &Path, path: &Path, source: &str, go_h
     script_lane::format_text(config, linter.as_ref(), &rel, lang, source).map_err(|message| EngineError::File { path: display, message })
 }
 
+type LaneOutputs =
+    (Vec<FileOutcome>, Option<Result<Vec<FileOutcome>, GoError>>, VetOutcome, Option<Result<fmtkit_lint::TypeAwareLint, TypeAwareError>>, Vec<String>);
+
+#[allow(clippy::too_many_arguments)]
+fn run_lanes(
+    config: &Config,
+    options: &Options,
+    cache: &Cache,
+    linter_slot: Option<&LinterSlot<'_>>,
+    progress: &Progress,
+    discovery: &Discovery,
+    go_files: &[SourceFile],
+    script_files: &[SourceFile],
+    eager_helper: Option<Result<Helper, GoError>>,
+    pool: &rayon::ThreadPool,
+) -> Result<LaneOutputs, EngineError> {
+    let ready_linter = match linter_slot {
+        Some(LinterSlot::Ready(linter)) => Some(*linter),
+        _ => None,
+    };
+    let state = Run { config, mode: options.mode, cache, linter: linter_slot, progress };
+    let to_check = type_aware_lane::files(ready_linter, script_files);
+
+    // A run that needs tsrs and cannot find it stops before writing anything.
+    let tsrs = match ready_linter.filter(|_| !to_check.is_empty()) {
+        Some(linter) => Some((linter, linter.locate_tsrs(&options.root)?)),
+        None => None,
+    };
+
+    // tsrs reads the files from disk: in check mode, which writes
+    // nothing, it runs beside the other lanes; in format mode, after them.
+    let beside = options.mode == Mode::Check;
+    let type_aware = |(linter, tsrs): &(&Linter, PathBuf)| type_aware_lane::run(&options.root, linter, tsrs, &to_check);
+
+    let (scripts, go, vet, types) = thread::scope(|s| {
+        let vet = s.spawn(|| vet_for(config, options, cache, discovery, go_files));
+        let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, options.go_helper.as_deref(), eager_helper, go_files, pool)));
+        let types = tsrs.as_ref().filter(|_| beside).map(|tsrs| s.spawn(|| type_aware(tsrs)));
+        let scripts: Vec<FileOutcome> = pool.install(|| script_files.par_iter().filter_map(|file| script_lane::process(&state, file)).collect());
+
+        (scripts, go.map(join), join(vet), types.map(join))
+    });
+
+    let types = types.or_else(|| tsrs.as_ref().map(type_aware));
+
+    Ok((scripts, go, vet, types, to_check))
+}
+
 fn vet_for(config: &Config, options: &Options, cache: &Cache, discovery: &Discovery, go_files: &[SourceFile]) -> VetOutcome {
     if !config.go.vet {
         return VetOutcome { skipped: Some("disabled by [go] vet".into()), ..VetOutcome::default() };
@@ -362,7 +430,7 @@ fn vet_for(config: &Config, options: &Options, cache: &Cache, discovery: &Discov
     fmtkit_go::vet(&options.root, &targets, memo.as_ref().map(|memo| memo as &dyn VetMemo), options.jobs.max(1))
 }
 
-/// Vet passes kept as cache marks.
+/// Vet outcomes kept in the cache.
 struct Marks<'a>(&'a Cache);
 
 impl VetMemo for Marks<'_> {
@@ -372,6 +440,14 @@ impl VetMemo for Marks<'_> {
 
     fn pass(&self, key: [u8; 32]) {
         self.0.mark(Key(key));
+    }
+
+    fn get(&self, key: &[u8; 32]) -> Option<Vec<Diagnostic>> {
+        self.0.get_vet(&Key(*key)).or_else(|| self.0.marked(&Key(*key)).then(Vec::new))
+    }
+
+    fn put(&self, key: [u8; 32], diagnostics: &[Diagnostic]) {
+        self.0.put_vet(Key(key), diagnostics);
     }
 }
 

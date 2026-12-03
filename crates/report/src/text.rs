@@ -17,7 +17,9 @@ const PATH: &str = "1;36";
 pub(crate) fn render(report: &Report, options: Options) -> String {
     let summary = Summary::of(report);
     let check = report.mode == Mode::Check;
-    let mut text = Text { out: String::new(), color: options.color };
+    let total_items = summary.violations + summary.lint + summary.complexity + summary.vet + summary.errors;
+    let estimated = total_items.saturating_mul(96).saturating_add(summary.changed.saturating_mul(80)).saturating_add(256);
+    let mut text = Text { out: String::with_capacity(estimated), color: options.color };
 
     if !options.quiet {
         if summary.files == 0 {
@@ -114,46 +116,115 @@ impl Text {
     fn group(&mut self, group: &Group<'_>, check: bool, show_applied: bool) {
         let label = if group.file.is_empty() { "workspace" } else { group.file };
 
-        self.line(PATH, &format!("  {label}"));
+        if self.color {
+            self.out.push_str("\x1b[");
+            self.out.push_str(PATH);
+            self.out.push_str("m  ");
+            self.out.push_str(label);
+            self.out.push_str("\x1b[0m\n");
+        } else {
+            self.out.push_str("  ");
+            self.out.push_str(label);
+            self.out.push('\n');
+        }
 
         for item in &group.items {
             self.item(item);
         }
 
         if let Some(error) = group.error {
-            let painted = if self.color { format!("\x1b[{RED}m    ! {error}\x1b[0m") } else { format!("    ! {error}") };
-
-            self.message(&painted);
+            if self.color {
+                self.out.push_str("\x1b[");
+                self.out.push_str(RED);
+                self.out.push_str("m    ! ");
+                self.message_inline(error);
+                self.out.push_str("\x1b[0m\n");
+            } else {
+                self.out.push_str("    ! ");
+                self.message(error);
+            }
         }
 
         if let Some(applied) = group.applied.filter(|_| show_applied) {
-            let verb = match (check, applied.is_empty()) {
-                (true, true) => "would reformat".to_owned(),
-                (false, true) => "reformatted".to_owned(),
-                (true, false) => format!("would apply {}", applied.join(", ")),
-                (false, false) => format!("applied {}", applied.join(", ")),
-            };
+            if self.color {
+                self.out.push_str("\x1b[");
+                self.out.push_str(GREEN);
+                self.out.push('m');
+            }
 
-            self.line(GREEN, &format!("    ✓ {verb}"));
+            self.out.push_str("    ✓ ");
+
+            match (check, applied.is_empty()) {
+                (true, true) => self.out.push_str("would reformat"),
+                (false, true) => self.out.push_str("reformatted"),
+                (true, false) => {
+                    self.out.push_str("would apply ");
+                    self.push_joined(applied);
+                }
+                (false, false) => {
+                    self.out.push_str("applied ");
+                    self.push_joined(applied);
+                }
+            }
+
+            if self.color {
+                self.out.push_str("\x1b[0m");
+            }
+
+            self.out.push('\n');
         }
 
         self.blank();
+    }
+
+    fn message_inline(&mut self, message: &str) {
+        for (index, part) in message.split('\n').enumerate() {
+            if index > 0 {
+                self.out.push_str("\n      ");
+            }
+
+            self.out.push_str(part);
+        }
+    }
+
+    fn push_joined(&mut self, items: &[String]) {
+        for (index, item) in items.iter().enumerate() {
+            if index > 0 {
+                self.out.push_str(", ");
+            }
+
+            self.out.push_str(item);
+        }
     }
 
     fn item(&mut self, item: &Item<'_>) {
         self.out.push_str("    ");
 
         if self.color {
-            let _ = write!(self.out, "\x1b[{MAGENTA}m[{}]\x1b[0m ", item.rule);
+            self.out.push_str("\x1b[");
+            self.out.push_str(MAGENTA);
+            self.out.push_str("m[");
+            self.out.push_str(item.rule);
+            self.out.push_str("]\x1b[0m ");
         } else {
-            let _ = write!(self.out, "[{}] ", item.rule);
+            self.out.push('[');
+            self.out.push_str(item.rule);
+            self.out.push_str("] ");
         }
 
-        let _ = match (item.line, item.column) {
-            (0, _) => Ok(()),
-            (line, 0) => write!(self.out, "line {line}: "),
-            (line, column) => write!(self.out, "line {line}:{column}: "),
-        };
+        match (item.line, item.column) {
+            (0, _) => {}
+            (line, 0) => {
+                self.out.push_str("line ");
+                let _ = write!(self.out, "{line}");
+                self.out.push_str(": ");
+            }
+            (line, column) => {
+                self.out.push_str("line ");
+                let _ = write!(self.out, "{line}:{column}");
+                self.out.push_str(": ");
+            }
+        }
 
         if item.severity == Severity::Warning {
             self.paint(YELLOW, "warning");

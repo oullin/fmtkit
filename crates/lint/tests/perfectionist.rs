@@ -184,10 +184,10 @@ fn lint(rules: &[Box<dyn rules::Rule>], code: &str, source_types: &[SourceType],
 fn apply(code: &str, findings: &[Finding]) -> Option<String> {
     let mut fixes: Vec<(u32, u32, String)> = findings
         .iter()
-        .filter(|finding| !finding.fix.is_empty())
-        .map(|finding| {
-            let mut edits = finding.fix.clone();
-
+        .filter_map(|finding| finding.fix.as_deref())
+        .map(|fix| fix.materialize(code))
+        .filter(|edits| !edits.is_empty())
+        .map(|mut edits| {
             edits.sort_by_key(|edit| (edit.start, edit.end));
 
             let start = edits.iter().map(|edit| edit.start).min().unwrap_or_default();

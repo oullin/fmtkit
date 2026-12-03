@@ -181,6 +181,6 @@ fn key_name(key: &PropertyKey<'_>) -> Option<String> {
 
 fn emit(ctx: &mut Context<'_, '_>, problems: Vec<Problem>) {
     for problem in problems {
-        ctx.report_with_fix(problem.span, problem.message, problem.fix);
+        ctx.report_with_shared_fix(problem.span, problem.message, problem.fix);
     }
 }

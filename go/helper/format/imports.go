@@ -189,7 +189,10 @@ func declNeedsGofmtSort(tf *token.File, d *ast.GenDecl) bool {
 			continue
 		}
 
-		if importPairOutOfOrder(prev, cur, prev.Path.Value, cur.Path.Value) {
+		prevPath, prevErr := strconv.Unquote(prev.Path.Value)
+		curPath, curErr := strconv.Unquote(cur.Path.Value)
+
+		if prevErr != nil || curErr != nil || importPairOutOfOrder(prev, cur, prevPath, curPath) {
 			return true
 		}
 	}
@@ -245,12 +248,36 @@ func importsAlreadyClean(fset *token.FileSet, file *ast.File) bool {
 			}
 		}
 
-		if d.Lparen.IsValid() && !importBlockClean(tf, d) {
+		if d.Lparen.IsValid() && (!importBlockClean(tf, d) || hasInBlockNonTrailingComment(file, d)) {
 			return false
 		}
 	}
 
 	return true
+}
+
+func hasInBlockNonTrailingComment(file *ast.File, d *ast.GenDecl) bool {
+	for _, cg := range file.Comments {
+		if cg.End() <= d.Lparen || cg.Pos() >= d.Rparen {
+			continue
+		}
+
+		trailing := false
+
+		for _, spec := range d.Specs {
+			if s, ok := spec.(*ast.ImportSpec); ok && s.Comment == cg {
+				trailing = true
+
+				break
+			}
+		}
+
+		if !trailing {
+			return true
+		}
+	}
+
+	return false
 }
 
 func importBlockClean(tf *token.File, d *ast.GenDecl) bool {

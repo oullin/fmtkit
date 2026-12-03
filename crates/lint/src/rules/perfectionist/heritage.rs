@@ -85,7 +85,7 @@ impl Rule for SortHeritageClauses {
             .select(|options| options.when.all_names_match(&names) && options.when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id())));
         let file = File::new(ctx, &self.base.directive);
         let spans: Vec<Span> = clauses.iter().map(|(span, _)| *span).collect();
-        let problems = sort(ctx.source(), &file, options, &spans, names);
+        let problems = sort(ctx.source(), &file, options, &spans, names, ctx.fix, ctx.collect_diagnostics);
 
         emit(ctx, problems);
     }
@@ -100,7 +100,7 @@ fn last_name(name: &TSTypeName<'_>) -> Option<String> {
     }
 }
 
-fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<String>) -> Vec<Problem> {
+fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<String>, want_fix: bool, want_message: bool) -> Vec<Problem> {
     let src = file.src(text);
     let mut items: Vec<Item> = Vec::with_capacity(spans.len());
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
@@ -133,9 +133,9 @@ fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<S
             if has_disabled {
                 let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-                report.run(partition, &ordered, &excluding)
+                report.run(partition, &ordered, &excluding, want_fix, want_message)
             } else {
-                report.run(partition, &ordered, &ordered)
+                report.run(partition, &ordered, &ordered, want_fix, want_message)
             }
         })
         .collect()

@@ -565,6 +565,9 @@ pub struct FixUnit {
     pub start: u32,
     pub end: u32,
     pub edits: Vec<Edit>,
+    /// Optional structured replacement pieces across `start..end`, allowing
+    /// nested fixes inside `Copy(from, to)` slices to compose bottom-up.
+    pub pieces: Vec<rules::FixPiece>,
 }
 
 impl FixUnit {
@@ -572,7 +575,11 @@ impl FixUnit {
         let start = edits.iter().map(|e| e.start).min()?;
         let end = edits.iter().map(|e| e.end).max()?;
 
-        Some(Self { start, end, edits })
+        Some(Self { start, end, edits, pieces: Vec::new() })
+    }
+
+    fn from_pieces(start: u32, end: u32, pieces: Vec<rules::FixPiece>) -> Self {
+        Self { start, end, edits: Vec::new(), pieces }
     }
 }
 
@@ -584,6 +591,50 @@ pub struct Pass {
     pub syntax_error: bool,
 }
 
+fn native_fix_to_unit(rc: std::rc::Rc<rules::NativeFix>, section_start: u32) -> Option<FixUnit> {
+    match std::rc::Rc::try_unwrap(rc) {
+        Ok(rules::NativeFix::Edits(edits)) => {
+            let edits =
+                if section_start == 0 { edits } else { edits.into_iter().map(|e| Edit::new(e.start + section_start, e.end + section_start, e.text)).collect() };
+
+            FixUnit::new(edits)
+        }
+        Ok(rules::NativeFix::Pieces { start, end, pieces }) => {
+            let pieces = if section_start == 0 {
+                pieces
+            } else {
+                pieces
+                    .into_iter()
+                    .map(|p| match p {
+                        rules::FixPiece::Copy(from, to) => rules::FixPiece::Copy(from + section_start, to + section_start),
+                        lit @ rules::FixPiece::Literal(_) => lit,
+                    })
+                    .collect()
+            };
+
+            Some(FixUnit::from_pieces(start + section_start, end + section_start, pieces))
+        }
+        Err(rc) => match &*rc {
+            rules::NativeFix::Edits(edits) => {
+                let edits = edits.iter().map(|e| Edit::new(e.start + section_start, e.end + section_start, e.text.clone())).collect();
+
+                FixUnit::new(edits)
+            }
+            rules::NativeFix::Pieces { start, end, pieces } => {
+                let pieces = pieces
+                    .iter()
+                    .map(|p| match p {
+                        rules::FixPiece::Copy(from, to) => rules::FixPiece::Copy(from + section_start, to + section_start),
+                        rules::FixPiece::Literal(lit) => rules::FixPiece::Literal(lit.clone()),
+                    })
+                    .collect();
+
+                Some(FixUnit::from_pieces(start + section_start, end + section_start, pieces))
+            }
+        },
+    }
+}
+
 /// One pass over `text`: parse and build semantic once per script section, run
 /// the native rules over it, then hand the same semantic to oxc_linter.
 ///
@@ -591,7 +642,7 @@ pub struct Pass {
 /// rule may then suppress a tsrs finding, which this pass cannot see, so its
 /// unused report carries no fix, and [`judge_type_aware`] withdraws the report
 /// when the directive did suppress one.
-#[allow(clippy::too_many_arguments, reason = "one pass reads every input once")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, reason = "one pass reads every input once")]
 pub fn run(
     oxc: &oxc_linter::Linter,
     natives: &Natives,
@@ -651,8 +702,10 @@ pub fn run(
 
         let host = ContextSubHost::new(semantic, record, section.start, options);
 
-        for finding in rules::run_all_dispatched(&natives.rules, dispatch, host.semantic(), rel) {
-            if !collect_diagnostics && finding.fix.is_empty() {
+        let mut seen_fix_ptrs: FxHashSet<usize> = FxHashSet::default();
+
+        for finding in rules::run_all_dispatched(&natives.rules, dispatch, host.semantic(), rel, fix, collect_diagnostics) {
+            if !collect_diagnostics && finding.fix.is_none() {
                 continue;
             }
 
@@ -680,10 +733,11 @@ pub fn run(
                 });
             }
 
-            if fix {
-                let edits = finding.fix.into_iter().map(|e| Edit::new(e.start + section.start, e.end + section.start, e.text)).collect();
-
-                pass.fixes.extend(FixUnit::new(edits));
+            if fix
+                && let Some(rc) = finding.fix
+                && seen_fix_ptrs.insert(std::rc::Rc::as_ptr(&rc).cast::<()>() as usize)
+            {
+                pass.fixes.extend(native_fix_to_unit(rc, section.start));
             }
         }
 

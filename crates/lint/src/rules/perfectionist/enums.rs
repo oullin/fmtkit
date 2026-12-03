@@ -168,7 +168,11 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, declaration: 
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
     let ordered = ordering(false);
 
-    if items.iter().any(|item| item.disabled) { report.run(&all, &ordered, &ordering(true)) } else { report.run(&all, &ordered, &ordered) }
+    if items.iter().any(|item| item.disabled) {
+        report.run(&all, &ordered, &ordering(true), ctx.fix, ctx.collect_diagnostics)
+    } else {
+        report.run(&all, &ordered, &ordered, ctx.fix, ctx.collect_diagnostics)
+    }
 }
 
 /// `computeNodeName`: a string literal's value, else the source text.

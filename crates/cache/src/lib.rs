@@ -57,7 +57,7 @@ pub const MARKS: usize = 64;
 pub struct Key(pub [u8; 32]);
 
 pub struct Cache {
-    store: Option<Store>,
+    store: Option<Box<Store>>,
 }
 
 /// What a file's metadata says about its content.
@@ -87,7 +87,10 @@ pub enum Lookup {
 
 struct Store {
     path: PathBuf,
-    config_hash: [u8; 32],
+    /// Pre-hashed `(version, config_hash, mode)` prefixes for [`Cache::key`].
+    key_prefix: [blake3::Hasher; 2],
+    /// Pre-hashed `(config_hash, mode)` prefixes for [`Store::path_key`].
+    path_prefix: [blake3::Hasher; 2],
     /// Stamps modified at or after this many nanoseconds are not remembered.
     settled: AtomicI64,
     tables: OnceLock<Tables>,
@@ -98,6 +101,9 @@ struct Store {
 type VetEntry = ([u8; 32], Box<[u8]>);
 
 struct Tables {
+    /// Raw bytes loaded from disk so loaded `Slot`s borrow slice ranges with
+    /// zero per-entry heap allocations.
+    backing: Vec<u8>,
     outcomes: Shards<Slot>,
     /// Path key to the stamp the path had and the content key it held then.
     stamps: Shards<(Stamp, Key)>,
@@ -109,11 +115,27 @@ struct Tables {
 
 struct Shards<V>([RwLock<FxHashMap<[u8; 32], V>>; SHARDS]);
 
+enum Encoded {
+    /// Byte range into [`Tables::backing`].
+    Slice(u32, u32),
+    /// Newly inserted entry from this run.
+    Owned(Box<[u8]>),
+}
+
+impl Encoded {
+    fn as_bytes<'a>(&'a self, backing: &'a [u8]) -> &'a [u8] {
+        match self {
+            Self::Slice(start, end) => &backing[*start as usize..*end as usize],
+            Self::Owned(bytes) => bytes,
+        }
+    }
+}
+
 /// An outcome kept encoded: a run decodes only the outcomes it hits, on the
-/// worker that hits them, and a store of thousands of findings loads and
-/// frees as a few thousand buffers.
+/// worker that hits them, and a store of thousands of findings loads from a
+/// single backing buffer with zero per-entry allocations.
 struct Slot {
-    encoded: Box<[u8]>,
+    encoded: Encoded,
     /// Hit or put during this run, so kept when the store is pruned.
     used: AtomicBool,
 }
@@ -143,11 +165,33 @@ impl Cache {
     /// Open the store for `root` inside `dir`, ignoring the environment.
     pub fn open_in(dir: &Path, root: &Path, config_hash: [u8; 32]) -> Self {
         let path = dir.join(format!("{}.bin", name(root)));
+        let make_key = |mode: Mode| {
+            let mut hasher = blake3::Hasher::new();
 
-        let store =
-            Store { path, config_hash, settled: AtomicI64::new(settled_before(SystemTime::now())), tables: OnceLock::new(), dirty: AtomicBool::new(false) };
+            hasher.update(&(fmtkit_core::VERSION.len() as u64).to_le_bytes());
+            hasher.update(fmtkit_core::VERSION.as_bytes());
+            hasher.update(&config_hash);
+            hasher.update(&[mode_byte(mode)]);
+            hasher
+        };
+        let make_path = |mode: Mode| {
+            let mut hasher = blake3::Hasher::new();
 
-        Self { store: Some(store) }
+            hasher.update(&config_hash);
+            hasher.update(&[mode_byte(mode)]);
+            hasher
+        };
+
+        let store = Store {
+            path,
+            key_prefix: [make_key(Mode::Format), make_key(Mode::Check)],
+            path_prefix: [make_path(Mode::Format), make_path(Mode::Check)],
+            settled: AtomicI64::new(settled_before(SystemTime::now())),
+            tables: OnceLock::new(),
+            dirty: AtomicBool::new(false),
+        };
+
+        Self { store: Some(Box::new(store)) }
     }
 
     /// Begin another run with this cache: stamps from within [`SETTLE`] of
@@ -187,12 +231,8 @@ impl Cache {
             return Key([0; 32]);
         };
 
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = store.key_prefix[usize::from(mode_byte(mode))].clone();
 
-        hasher.update(&(fmtkit_core::VERSION.len() as u64).to_le_bytes());
-        hasher.update(fmtkit_core::VERSION.as_bytes());
-        hasher.update(&store.config_hash);
-        hasher.update(&[mode_byte(mode)]);
         hasher.update(&(rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
         hasher.update(content);
@@ -228,9 +268,10 @@ impl Cache {
     /// Thread-safe.
     pub fn get(&self, key: &Key) -> Option<FileOutcome> {
         let store = self.store.as_ref()?;
-        let shard = store.tables().outcomes.shard(key).read().unwrap_or_else(PoisonError::into_inner);
+        let tables = store.tables();
+        let shard = tables.outcomes.shard(key).read().unwrap_or_else(PoisonError::into_inner);
         let slot = shard.get(&key.0)?;
-        let outcome = postcard::from_bytes::<wire::Outcome>(&slot.encoded).ok()?;
+        let outcome = postcard::from_bytes::<wire::Outcome>(slot.encoded.as_bytes(&tables.backing)).ok()?;
 
         slot.used.store(true, Ordering::Relaxed);
 
@@ -296,17 +337,18 @@ impl Cache {
             return;
         };
 
-        let mut shard = store.tables().outcomes.shard(&key).write().unwrap_or_else(PoisonError::into_inner);
+        let tables = store.tables();
+        let mut shard = tables.outcomes.shard(&key).write().unwrap_or_else(PoisonError::into_inner);
 
         if let Some(slot) = shard.get(&key.0)
-            && *slot.encoded == *encoded
+            && slot.encoded.as_bytes(&tables.backing) == encoded.as_slice()
         {
             slot.used.store(true, Ordering::Relaxed);
 
             return;
         }
 
-        shard.insert(key.0, Slot { encoded: encoded.into_boxed_slice(), used: AtomicBool::new(true) });
+        shard.insert(key.0, Slot { encoded: Encoded::Owned(encoded.into_boxed_slice()), used: AtomicBool::new(true) });
         store.dirty.store(true, Ordering::Relaxed);
     }
 
@@ -444,10 +486,8 @@ impl Store {
 
     /// The key a path's stamp is stored under.
     fn path_key(&self, mode: Mode, rel: &str) -> Key {
-        let mut hasher = blake3::Hasher::new();
+        let mut hasher = self.path_prefix[usize::from(mode_byte(mode))].clone();
 
-        hasher.update(&self.config_hash);
-        hasher.update(&[mode_byte(mode)]);
         hasher.update(&(rel.len() as u64).to_le_bytes());
         hasher.update(rel.as_bytes());
 
@@ -488,7 +528,8 @@ impl Tables {
     /// The store file's bytes, sorted so equal stores encode equally.
     fn encode(&self) -> io::Result<Vec<u8>> {
         let outcomes: Vec<_> = self.outcomes.0.iter().map(read).collect();
-        let mut entries: Vec<([u8; 32], &[u8])> = outcomes.iter().flat_map(|shard| shard.iter().map(|(key, slot)| (*key, &*slot.encoded))).collect();
+        let mut entries: Vec<([u8; 32], &[u8])> =
+            outcomes.iter().flat_map(|shard| shard.iter().map(|(key, slot)| (*key, slot.encoded.as_bytes(&self.backing)))).collect();
 
         entries.sort_unstable_by_key(|entry| entry.0);
 
@@ -511,7 +552,7 @@ impl Tables {
     /// Read a store file. A missing, foreign, corrupt, or other-version file
     /// reads as empty.
     fn load(path: &Path) -> Self {
-        let mut tables = Self { outcomes: Shards::empty(), stamps: Shards::empty(), marks: Mutex::default(), vet: Mutex::default() };
+        let mut tables = Self { backing: Vec::new(), outcomes: Shards::empty(), stamps: Shards::empty(), marks: Mutex::default(), vet: Mutex::default() };
 
         let Ok(bytes) = fs::read(path) else {
             return tables;
@@ -532,8 +573,22 @@ impl Tables {
         tables.outcomes.reserve(stored.entries.len() / SHARDS + 16);
         tables.stamps.reserve(stored.stamps.len() / SHARDS + 16);
 
+        let base = bytes.as_ptr().addr();
+        let mut used_backing = false;
+
         for (key, encoded) in stored.entries {
-            tables.outcomes.insert(key, Slot { encoded: encoded.into(), used: AtomicBool::new(false) });
+            let start = encoded.as_ptr().addr().saturating_sub(base);
+            let end = start + encoded.len();
+            let slot_encoded = if end <= bytes.len()
+                && let (Ok(s), Ok(e)) = (u32::try_from(start), u32::try_from(end))
+            {
+                used_backing = true;
+                Encoded::Slice(s, e)
+            } else {
+                Encoded::Owned(encoded.into())
+            };
+
+            tables.outcomes.insert(key, Slot { encoded: slot_encoded, used: AtomicBool::new(false) });
         }
 
         for (path_key, stamp, key) in stored.stamps {
@@ -542,6 +597,10 @@ impl Tables {
 
         *tables.marks.get_mut().unwrap_or_else(PoisonError::into_inner) = stored.marks;
         *tables.vet.get_mut().unwrap_or_else(PoisonError::into_inner) = stored.vet.into_iter().map(|(k, b)| (k, b.into())).collect();
+
+        if used_backing {
+            tables.backing = bytes;
+        }
 
         tables
     }

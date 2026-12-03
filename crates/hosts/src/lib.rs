@@ -25,6 +25,8 @@ mod markup;
 mod raw;
 
 use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
 use fmtkit_config::TsFormat;
 use fmtkit_core::{Lang, LineIndex};
@@ -68,19 +70,67 @@ pub(crate) type ScriptFormatter<'f> = &'f dyn Fn(Lang, &str, &TsFormat) -> Resul
 pub fn format_host(rel: &str, lang: Lang, source: &str, options: &TsFormat) -> Result<Formatted, HostError> {
     let _ = rel;
 
-    format_with(lang, source, options, &fmtkit_ts::format_embedded)
+    format_with_mode(lang, source, options, &fmtkit_ts::format_embedded, false, true)
+}
+
+/// Like [`format_host`], tailored for check mode: skips follow-up convergence
+/// rounds once Round 1 already changed the document and no further step can
+/// appear in `applied`, and runs embedded scripts with
+/// [`fmtkit_ts::format_embedded_for_check`].
+pub fn format_host_for_check(rel: &str, lang: Lang, source: &str, options: &TsFormat) -> Result<Formatted, HostError> {
+    let _ = rel;
+
+    format_with_mode(lang, source, options, &fmtkit_ts::format_embedded_for_check, true, true)
 }
 
 /// [`format_host`] with the embedded script formatter supplied by the caller.
+#[cfg(test)]
 pub(crate) fn format_with(lang: Lang, source: &str, options: &TsFormat, scripts: ScriptFormatter<'_>) -> Result<Formatted, HostError> {
-    let mut formatted = round(lang, source, options, scripts)?;
+    format_with_mode(lang, source, options, scripts, false, false)
+}
+
+fn format_with_mode(
+    lang: Lang,
+    source: &str,
+    options: &TsFormat,
+    scripts: ScriptFormatter<'_>,
+    check_mode: bool,
+    memoize_scripts: bool,
+) -> Result<Formatted, HostError> {
+    // Memoize embedded script outputs that already converged in an earlier
+    // round so Round 2+ does not re-parse/re-format unchanged `<script>` or
+    // Vue template expressions.
+    let settled: RefCell<HashSet<(Lang, bool, String)>> = RefCell::new(HashSet::new());
+    let memoized = |script_lang: Lang, code: &str, opts: &TsFormat| -> Result<String, TsError> {
+        if !memoize_scripts {
+            return scripts(script_lang, code, opts);
+        }
+
+        let key_quote = opts.single_quote;
+
+        if settled.borrow().contains(&(script_lang, key_quote, code.to_owned())) {
+            return Ok(code.to_owned());
+        }
+
+        let output = scripts(script_lang, code, opts)?;
+
+        settled.borrow_mut().insert((script_lang, key_quote, output.clone()));
+
+        Ok(output)
+    };
+
+    let mut formatted = round(lang, source, options, &memoized)?;
 
     if formatted.output == source {
         return Ok(formatted);
     }
 
+    if check_mode && check_steps_complete(lang, &formatted.output, &formatted.applied) {
+        return Ok(formatted);
+    }
+
     for _ in 0..EXTRA_ROUNDS {
-        let next = round(lang, &formatted.output, options, scripts)?;
+        let next = round(lang, &formatted.output, options, &memoized)?;
 
         if next.output == formatted.output {
             return Ok(formatted);
@@ -96,6 +146,12 @@ pub(crate) fn format_with(lang: Lang, source: &str, options: &TsFormat, scripts:
     }
 
     Err(HostError::Invariant { step: "idempotency", message: format!("the document still changes after {EXTRA_ROUNDS} extra rounds") })
+}
+
+/// In check mode, once Round 1 has already changed a plain Markdown document
+/// with no script or style fences, Round 2 cannot add any new step to `applied`.
+fn check_steps_complete(lang: Lang, output: &str, applied: &[&'static str]) -> bool {
+    lang == Lang::Markdown && applied.contains(&"markdown") && !markdown::has_supported_fence(output)
 }
 
 /// One formatting round over the whole document.

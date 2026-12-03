@@ -2,12 +2,14 @@
 //! comments, carrying trailing comments along, and fixing blank lines.
 
 use std::borrow::Cow;
+use std::rc::Rc;
 use std::sync::LazyLock;
 
 use oxc_span::Span;
 use regress::Regex;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use crate::rules::{FixPiece, NativeFix};
 use fmtkit_core::Edit;
 
 use super::options::{Newlines, Options, PartitionComment};
@@ -29,7 +31,7 @@ pub struct Messages {
 pub struct Problem {
     pub span: Span,
     pub message: String,
-    pub fix: Vec<Edit>,
+    pub fix: Option<Rc<NativeFix>>,
 }
 
 pub struct Report<'r> {
@@ -53,7 +55,7 @@ fn single_line(text: &str) -> Cow<'_, str> {
 
 impl Report<'_> {
     /// `reportAllErrors` over `nodes`, given perfectionist's two sorts.
-    pub fn run(&self, nodes: &[usize], sorted: &[usize], sorted_excluding_disabled: &[usize]) -> Vec<Problem> {
+    pub fn run(&self, nodes: &[usize], sorted: &[usize], sorted_excluding_disabled: &[usize], want_fix: bool, want_message: bool) -> Vec<Problem> {
         let items = self.items;
         let has_deps = self.messages.dependency_order.is_some() && nodes.iter().any(|&node| !items[node].dependencies.is_empty());
 
@@ -69,7 +71,7 @@ impl Report<'_> {
         let index: FxHashMap<usize, usize> = sorted.iter().enumerate().map(|(i, &node)| (node, i)).collect();
         let index_excluding: FxHashMap<usize, usize> = sorted_excluding_disabled.iter().enumerate().map(|(i, &node)| (node, i)).collect();
         let cycles = if has_deps { circular(items, nodes) } else { FxHashSet::default() };
-        let mut fix: Option<Vec<Edit>> = None;
+        let mut fix: Option<Option<Rc<NativeFix>>> = None;
         let mut problems = Vec::new();
 
         for (position, &right) in nodes.iter().enumerate() {
@@ -98,8 +100,8 @@ impl Report<'_> {
             }
 
             for id in ids {
-                let fix = fix.get_or_insert_with(|| self.fix(nodes, sorted_excluding_disabled)).clone();
-                let message = self.message(id, left, right, unordered);
+                let fix = if want_fix { fix.get_or_insert_with(|| self.build_fix(nodes, sorted_excluding_disabled).map(Rc::new)).clone() } else { None };
+                let message = if want_message { self.message(id, left, right, unordered) } else { String::new() };
 
                 problems.push(Problem { span: items[right].span, message, fix });
             }
@@ -149,18 +151,85 @@ impl Report<'_> {
     }
 
     /// `createFixProvider`: every report of one sort shares one merged fix.
-    fn fix(&self, nodes: &[usize], sorted: &[usize]) -> Vec<Edit> {
-        let order = self.order_fixes(nodes, sorted);
+    /// When only reordering nodes (no trailing comment or blank-line edits),
+    /// emits structured [`NativeFix::Pieces`] so nested fixes inside moved
+    /// ranges can be composed in a single lint round without cloning slices.
+    fn build_fix(&self, nodes: &[usize], sorted: &[usize]) -> Option<NativeFix> {
         let comments = self.comment_after_fixes(nodes, sorted);
-        let fixes = if comments.is_empty() {
+
+        if comments.is_empty() {
             let newlines = self.newline_fixes(nodes, sorted);
 
-            if newlines.is_empty() { order } else { [order, newlines].concat() }
-        } else {
-            [order, comments].concat()
-        };
+            if newlines.is_empty() {
+                return self.order_pieces(nodes, sorted);
+            }
 
-        self.merge(fixes)
+            let order = self.order_fixes(nodes, sorted);
+            let merged = self.merge([order, newlines].concat());
+
+            return (!merged.is_empty()).then_some(NativeFix::Edits(merged));
+        }
+
+        let order = self.order_fixes(nodes, sorted);
+        let merged = self.merge([order, comments].concat());
+
+        (!merged.is_empty()).then_some(NativeFix::Edits(merged))
+    }
+
+    fn order_pieces(&self, nodes: &[usize], sorted: &[usize]) -> Option<NativeFix> {
+        let src = self.src;
+        let mut moves: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+
+        for (&node, &sorted_node) in nodes.iter().zip(sorted) {
+            if node == sorted_node {
+                continue;
+            }
+
+            let (node, sorted_node) = (&self.items[node], &self.items[sorted_node]);
+            let (from, to) = self.node_range(sorted_node.span, self.partition_comment);
+            let sorted_text = src.text_of(sorted_node.span);
+            let next = src.token_after(node.span.end);
+            let safe_end = sorted_text.ends_with(';') || sorted_text.ends_with(',');
+            let next_on_same_line = next.is_some_and(|next| src.line(next) == src.line(node.span.end));
+            let next_safe = next.and_then(|next| src.char_at(next)).is_some_and(|c| c == ';' || c == ',');
+            let add_semi = sorted_node.semicolon && !safe_end && !next_safe && next_on_same_line;
+            let (start, end) = self.node_range(node.span, self.partition_comment);
+
+            moves.push((start, end, from, to, add_semi));
+        }
+
+        if moves.is_empty() {
+            return None;
+        }
+
+        moves.sort_by_key(|&(start, end, _, _, _)| (start, end));
+
+        let start = moves[0].0;
+        let end = moves[moves.len() - 1].1;
+        let mut last = start;
+        let mut pieces = Vec::with_capacity(moves.len() * 2);
+
+        for (dest_start, dest_end, from, to, add_semi) in moves {
+            if dest_start < last {
+                return None;
+            }
+
+            if dest_start > last {
+                pieces.push(FixPiece::Copy(last, dest_start));
+            }
+
+            if to > from {
+                pieces.push(FixPiece::Copy(from, to));
+            }
+
+            if add_semi {
+                pieces.push(FixPiece::Literal(";".to_owned()));
+            }
+
+            last = dest_end;
+        }
+
+        Some(NativeFix::Pieces { start, end, pieces })
     }
 
     /// `mergeFixes`: one edit spanning them all, or none when they overlap
@@ -175,7 +244,7 @@ impl Report<'_> {
         let start = fixes[0].start;
         let end = fixes[fixes.len() - 1].end;
         let mut last = start;
-        let mut text = String::new();
+        let mut text = String::with_capacity(end.saturating_sub(start) as usize);
 
         for fix in &fixes {
             if fix.start < last {

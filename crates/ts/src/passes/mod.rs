@@ -56,7 +56,13 @@ impl Pass {
 
                 class_reorder::edits(text, program)
             }
-            Self::DeclarationReorder => declaration_reorder::edits(text, program),
+            Self::DeclarationReorder => {
+                if !text.contains("import") && !text.contains("const") {
+                    return EditSet::new();
+                }
+
+                declaration_reorder::edits(text, program)
+            }
             Self::BlankLine => blank_line::edits(text, program),
             Self::FluentChain => {
                 if !text.contains('.') || !text.contains('(') {
@@ -66,7 +72,7 @@ impl Pass {
                 fluent_chain::edits(text, program)
             }
             Self::DrizzleQuery => {
-                if !text.contains('.') || !text.contains('(') {
+                if !text.contains("drizzle-orm") {
                     return EditSet::new();
                 }
 

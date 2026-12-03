@@ -31,6 +31,25 @@ impl<'a> From<&'a Diagnostic> for Item<'a> {
 
 /// Every path with something to say, sorted by path. Clean files are left out.
 pub(crate) fn groups(report: &Report) -> Vec<Group<'_>> {
+    if report.complexity.is_empty() && report.vet.errors.is_empty() {
+        let mut out = Vec::with_capacity(report.files.len());
+
+        for file in &report.files {
+            if !file.changed && file.error.is_none() && file.violations.is_empty() && file.lint.is_empty() {
+                continue;
+            }
+
+            let mut items = Vec::with_capacity(file.violations.len() + file.lint.len());
+
+            items.extend(file.violations.iter().chain(&file.lint).map(Item::from));
+            items.sort_by_key(|item| (item.line, item.column));
+
+            out.push(Group { file: &file.file, items, error: file.error.as_deref(), applied: file.changed.then_some(file.applied.as_slice()) });
+        }
+
+        return out;
+    }
+
     let mut groups: BTreeMap<&str, Group<'_>> = BTreeMap::new();
 
     for file in &report.files {
@@ -40,6 +59,7 @@ pub(crate) fn groups(report: &Report) -> Vec<Group<'_>> {
 
         let group = entry(&mut groups, &file.file);
 
+        group.items.reserve(file.violations.len() + file.lint.len());
         group.items.extend(file.violations.iter().chain(&file.lint).map(Item::from));
         group.error = file.error.as_deref();
         group.applied = file.changed.then_some(file.applied.as_slice());

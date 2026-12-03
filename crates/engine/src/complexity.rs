@@ -43,6 +43,10 @@ fn breach(rule: &str, file: &str, score: &ComplexityScore, value: u32, limit: u3
 }
 
 fn stale_entries(root: &Path, policy: &Complexity, lanes: &[Lane], scope: &[SourceFile], outcomes: &[FileOutcome]) -> Vec<ComplexityFinding> {
+    if policy.allow.is_empty() {
+        return Vec::new();
+    }
+
     let matched: FxHashSet<&str> = outcomes.iter().flat_map(|o| o.complexity.iter().map(|s| s.key.as_str())).collect();
     let failed: FxHashSet<&str> = outcomes.iter().filter(|o| o.error.is_some()).map(|o| o.file.as_str()).collect();
     let covered: FxHashSet<&str> = scope.iter().filter(|f| is_scored(f) && !failed.contains(f.rel.as_str())).map(|f| f.rel.as_str()).collect();

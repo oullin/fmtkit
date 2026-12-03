@@ -480,6 +480,46 @@ pub fn compatible(hello: &Hello, dev_build: bool) -> bool {
     hello.proto == PROTOCOL_VERSION && (hello.version == VERSION || hello.version == DEV_VERSION || dev_build)
 }
 
+/// Locate `explicit` (or the default helper) and verify its `--version` banner
+/// matches this release without starting the framing loop. Used when every Go
+/// file in a run settles natively so missing or mismatched helpers still fail
+/// with [`GoError::NotFound`] or [`GoError::Version`].
+pub fn verify_helper(explicit: Option<&Path>) -> Result<(), GoError> {
+    let path = locate::helper(explicit)?;
+    let output =
+        Command::new(&path).arg("--version").stdin(Stdio::null()).output().map_err(|e| GoError::Spawn(format!("cannot start {}: {e}", path.display())))?;
+
+    if !output.status.success() {
+        return Err(GoError::Spawn(format!("{} --version exited with {}", path.display(), output.status)));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hello =
+        parse_version_banner(&text).ok_or_else(|| GoError::Protocol(format!("unexpected --version output from {}: {}", path.display(), text.trim())))?;
+
+    check_compatible(&hello, cfg!(debug_assertions))
+}
+
+fn check_compatible(hello: &Hello, dev_build: bool) -> Result<(), GoError> {
+    if compatible(hello, dev_build) {
+        return Ok(());
+    }
+
+    Err(GoError::Version {
+        found: format!("{} (fmtkit-go-helper {})", hello.proto, hello.version),
+        expected: format!("{PROTOCOL_VERSION} (fmtkit-go-helper {VERSION})"),
+        version: VERSION.into(),
+    })
+}
+
+fn parse_version_banner(text: &str) -> Option<Hello> {
+    let rest = text.trim().strip_prefix("fmtkit-go-helper ")?;
+    let (version, proto_part) = rest.split_once(" (protocol ")?;
+    let proto: u32 = proto_part.strip_suffix(')')?.parse().ok()?;
+
+    Some(Hello { proto, version: version.to_owned() })
+}
+
 impl State {
     /// The next free id, skipping 0 (reserved for Hello and Shutdown) and any id
     /// still pending after the counter wraps.
@@ -795,5 +835,16 @@ mod tests {
         assert!(matches!(Failure::Crashed("x".into()).error(), crate::GoError::Crashed(m) if m == "x"));
         assert!(matches!(Failure::Protocol("y".into()).error(), crate::GoError::Protocol(m) if m == "y"));
         assert!(matches!(Failure::Closed.error(), crate::GoError::Crashed(_)));
+    }
+
+    #[test]
+    fn parses_and_checks_helper_version_banner() {
+        let parsed = super::parse_version_banner("fmtkit-go-helper 0.0.0-smoke (protocol 1)\n").expect("banner");
+
+        assert_eq!(parsed.version, "0.0.0-smoke");
+        assert_eq!(parsed.proto, 1);
+        assert!(super::parse_version_banner("garbage").is_none());
+        assert!(matches!(super::check_compatible(&parsed, false), Err(crate::GoError::Version { .. })));
+        assert!(super::check_compatible(&Hello { proto: PROTOCOL_VERSION, version: VERSION.into() }, false).is_ok());
     }
 }

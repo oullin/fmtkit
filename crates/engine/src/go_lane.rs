@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
 
@@ -11,7 +11,7 @@ use fmtkit_cache::{Fresh, Lookup};
 use fmtkit_config::Config;
 use fmtkit_core::{FileOutcome, Lang, Mode, is_test_file};
 use fmtkit_discover::SourceFile;
-use fmtkit_go::{GoError, Helper, Limits, NativeOutcome, Reply, Request, Steps, Ticket, locate_helper, try_process};
+use fmtkit_go::{GoError, Helper, Limits, NativeOutcome, Reply, Request, Steps, Ticket, locate_helper, try_process, verify_helper};
 
 use crate::{Run, write};
 
@@ -38,12 +38,18 @@ fn read_file_into(path: &Path, size_hint: u64, buf: &mut Vec<u8>) -> std::io::Re
 
         buf.resize(cap, 0);
 
-        let n = file.read(buf)?;
+        let mut total = 0;
 
-        if n < cap {
-            buf.truncate(n);
+        while total < cap {
+            let n = file.read(&mut buf[total..])?;
 
-            return Ok(());
+            if n == 0 {
+                buf.truncate(total);
+
+                return Ok(());
+            }
+
+            total += n;
         }
 
         // File grew since index snapshot: finish reading the rest.
@@ -78,13 +84,21 @@ pub fn process(
 
     let helper_cell: OnceLock<Result<Helper, String>> = OnceLock::new();
     let spawn_err: OnceLock<GoError> = OnceLock::new();
+    let had_miss = AtomicBool::new(false);
+    let mut eager_err: Option<GoError> = None;
 
-    if let Some(Ok(helper)) = eager_helper {
-        let _ = helper_cell.set(Ok(helper));
+    match eager_helper {
+        Some(Ok(helper)) => {
+            let _ = helper_cell.set(Ok(helper));
+        }
+        Some(Err(err)) => {
+            eager_err = Some(err);
+        }
+        None => {}
     }
 
     let pending: Result<Vec<Pending<'_>>, GoError> =
-        pool.install(|| files.par_iter().map(|file| read_and_submit(run, go_helper, &helper_cell, &spawn_err, check_mode, file)).collect());
+        pool.install(|| files.par_iter().map(|file| read_and_submit(run, go_helper, &helper_cell, &spawn_err, &had_miss, check_mode, file)).collect());
 
     let helper = helper_cell.into_inner().and_then(Result::ok);
     let pending = match pending {
@@ -102,6 +116,12 @@ pub fn process(
 
     if let Some(helper) = helper {
         helper.shutdown()?;
+    } else if had_miss.load(Ordering::Relaxed) {
+        if let Some(err) = eager_err {
+            return Err(err);
+        }
+
+        verify_helper(go_helper)?;
     }
 
     Ok(outcomes)
@@ -120,8 +140,10 @@ fn run_fallback_worker(
     fb_rx: &mpsc::Receiver<(usize, Vec<u8>, Steps)>,
 ) -> Result<Vec<FileOutcome>, GoError> {
     let Ok(first) = fb_rx.recv() else {
-        if let Some(Ok(helper)) = eager_helper {
-            helper.shutdown()?;
+        match eager_helper {
+            Some(Ok(helper)) => helper.shutdown()?,
+            Some(Err(err)) => return Err(err),
+            None => verify_helper(go_helper)?,
         }
 
         return Ok(Vec::new());
@@ -322,6 +344,7 @@ fn read_and_submit<'f>(
     go_helper: Option<&Path>,
     helper_cell: &OnceLock<Result<Helper, String>>,
     spawn_err: &OnceLock<GoError>,
+    had_miss: &AtomicBool,
     check_mode: bool,
     file: &'f SourceFile,
 ) -> Result<Pending<'f>, GoError> {
@@ -335,6 +358,7 @@ fn read_and_submit<'f>(
         return Ok(Pending::Done(None));
     }
 
+    had_miss.store(true, Ordering::Relaxed);
     let located_path = if helper_cell.get().is_none() { Some(locate_helper(go_helper)?) } else { None };
 
     let mut steps = steps(run.config, &file.abs);

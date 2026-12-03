@@ -504,6 +504,10 @@ pub(crate) fn lex(src: &str, tokens: &mut Vec<Token>, comments: &mut Vec<Comment
 
             pos = scan_ident(src, pos);
 
+            if pos == start {
+                return Err(());
+            }
+
             let kind = keyword(&src[start..pos]);
 
             tokens.push(Token { kind, start: to_u32(start), end: to_u32(pos), implicit: false });
@@ -666,12 +670,24 @@ fn scan_number(bytes: &[u8], start: usize) -> Result<(TokenKind, usize), ()> {
         }
     }
 
+    let digits_start = pos;
+
     pos = scan_digits(bytes, pos, base);
+
+    if base != 10 && pos == digits_start && !(base == 16 && pos < bytes.len() && bytes[pos] == b'.') {
+        return Err(());
+    }
 
     if pos < bytes.len() && bytes[pos] == b'.' && (base == 10 || base == 16) {
         kind = TokenKind::Float;
         pos += 1;
+        let digits_start = pos;
+
         pos = scan_digits(bytes, pos, base);
+
+        if base != 10 && pos == digits_start && !(base == 16 && pos < bytes.len() && bytes[pos] == b'.') {
+            return Err(());
+        }
     }
 
     if pos < bytes.len() {
@@ -729,6 +745,38 @@ fn scan_digits(bytes: &[u8], mut pos: usize, base: u8) -> usize {
     pos
 }
 
+fn scan_escape(bytes: &[u8], pos: usize, quote: u8) -> Result<usize, ()> {
+    let Some(&esc) = bytes.get(pos + 1) else {
+        return Err(());
+    };
+
+    match esc {
+        b'a' | b'b' | b'f' | b'n' | b'r' | b't' | b'v' | b'\\' => Ok(pos + 2),
+        b if b == quote => Ok(pos + 2),
+        b'x' => scan_hex_digits(bytes, pos + 2, 2),
+        b'u' => scan_hex_digits(bytes, pos + 2, 4),
+        b'U' => scan_hex_digits(bytes, pos + 2, 8),
+        b'0'..=b'7' => {
+            if bytes.get(pos + 2).is_some_and(|b| (b'0'..=b'7').contains(b)) && bytes.get(pos + 3).is_some_and(|b| (b'0'..=b'7').contains(b)) {
+                Ok(pos + 4)
+            } else {
+                Err(())
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+fn scan_hex_digits(bytes: &[u8], pos: usize, count: usize) -> Result<usize, ()> {
+    let end = pos.checked_add(count).ok_or(())?;
+
+    if end > bytes.len() || !bytes[pos..end].iter().all(u8::is_ascii_hexdigit) {
+        return Err(());
+    }
+
+    Ok(end)
+}
+
 fn scan_string(bytes: &[u8], start: usize) -> Result<usize, ()> {
     let mut pos = start + 1;
 
@@ -736,7 +784,7 @@ fn scan_string(bytes: &[u8], start: usize) -> Result<usize, ()> {
         match bytes[pos] {
             b'"' => return Ok(pos + 1),
             b'\\' => {
-                pos += 2;
+                pos = scan_escape(bytes, pos, b'"')?;
             }
             b'\n' | b'\r' => return Err(()),
             _ => pos += 1,
@@ -765,20 +813,22 @@ fn scan_raw_string(bytes: &[u8], start: usize, lines: &mut LineTable) -> Result<
 }
 
 fn scan_rune(bytes: &[u8], start: usize) -> Result<usize, ()> {
-    let mut pos = start + 1;
+    let pos = start + 1;
+    let &first = bytes.get(pos).ok_or(())?;
 
-    while pos < bytes.len() {
-        match bytes[pos] {
-            b'\'' => return Ok(pos + 1),
-            b'\\' => {
-                pos += 2;
-            }
-            b'\n' | b'\r' => return Err(()),
-            _ => pos += 1,
+    let next = match first {
+        b'\'' | b'\n' | b'\r' => return Err(()),
+        b'\\' => scan_escape(bytes, pos, b'\'')?,
+        b if b < 0x80 => pos + 1,
+        _ => {
+            let s = std::str::from_utf8(&bytes[pos..]).map_err(|_| ())?;
+            let ch = s.chars().next().ok_or(())?;
+
+            pos + ch.len_utf8()
         }
-    }
+    };
 
-    Err(())
+    if bytes.get(next) == Some(&b'\'') { Ok(next + 1) } else { Err(()) }
 }
 
 #[allow(clippy::too_many_lines)]

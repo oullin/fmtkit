@@ -44,8 +44,9 @@ pub(crate) fn is_gofmt_clean(src: &str, arena: &Arena, file: &File, raw_buf: &mu
         return false;
     }
 
-    // Bail on files with `// +build` (go/printer rewrites or moves `//go:build` / `// +build` lines).
-    if src.contains("// +build") || src.contains("//+build") {
+    // Bail on files with `// +build` or `//go:build` (go/printer can rewrite or
+    // insert blank lines around build constraints).
+    if src.contains("// +build") || src.contains("//+build") || src.contains("//go:build") {
         return false;
     }
 
@@ -58,7 +59,9 @@ pub(crate) fn is_gofmt_clean(src: &str, arena: &Arena, file: &File, raw_buf: &mu
         return false;
     }
 
-    run_tabwriter(raw_buf, out_buf, tab);
+    if !run_tabwriter(raw_buf, out_buf, tab) {
+        return false;
+    }
 
     out_buf.as_slice() == bytes
 }
@@ -2007,9 +2010,13 @@ fn walk_binary(arena: &Arena, expr_id: ExprId) -> (bool, bool, u8) {
 //                    DiscardEmptyColumns | TabIndent)
 // ---------------------------------------------------------------------------
 
+/// Maximum alignment matrix cells (`rows * max_cols`) handled natively before
+/// falling back to the Go helper.
+const MAX_ALIGN_CELLS: usize = 65_536;
+
 /// Process `raw` (containing `VTAB` elastic column separators and `FF` block
 /// flushes) into `out` matching Go's `text/tabwriter` + `go/printer`'s trimmer.
-fn run_tabwriter(raw: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) {
+fn run_tabwriter(raw: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) -> bool {
     out.reserve(raw.len() + 64);
 
     // Split into elastic blocks terminated by `FF`.
@@ -2025,11 +2032,15 @@ fn run_tabwriter(raw: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) {
             continue;
         }
 
-        flush_tabwriter_block(block, out, tab);
+        if !flush_tabwriter_block(block, out, tab) {
+            return false;
+        }
     }
+
+    true
 }
 
-fn flush_tabwriter_block(block: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) {
+fn flush_tabwriter_block(block: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) -> bool {
     tab.lines.clear();
 
     let mut start = 0usize;
@@ -2074,11 +2085,15 @@ fn flush_tabwriter_block(block: &[u8], out: &mut Vec<u8>, tab: &mut TabScratch) 
             i += 1;
         }
 
-        emit_aligned_group(block, group_start, i, out, tab);
+        if !emit_aligned_group(block, group_start, i, out, tab) {
+            return false;
+        }
     }
+
+    true
 }
 
-fn emit_aligned_group(block: &[u8], group_start: usize, group_end: usize, out: &mut Vec<u8>, tab: &mut TabScratch) {
+fn emit_aligned_group(block: &[u8], group_start: usize, group_end: usize, out: &mut Vec<u8>, tab: &mut TabScratch) -> bool {
     tab.cells.clear();
     tab.rows.clear();
 
@@ -2108,9 +2123,16 @@ fn emit_aligned_group(block: &[u8], group_start: usize, group_end: usize, out: &
     }
 
     let nrows = tab.rows.len();
+    let Some(grid_cells) = nrows.checked_mul(max_cols) else {
+        return false;
+    };
+
+    if grid_cells > MAX_ALIGN_CELLS {
+        return false;
+    }
 
     tab.widths.clear();
-    tab.widths.resize(nrows * max_cols, 0);
+    tab.widths.resize(grid_cells, 0);
 
     for col in 0..max_cols {
         let mut r = 0usize;
@@ -2173,6 +2195,8 @@ fn emit_aligned_group(block: &[u8], group_start: usize, group_end: usize, out: &
             out.push(b'\n');
         }
     }
+
+    true
 }
 
 /// Visual width of a cell in Go's `text/tabwriter` with `TabIndent`: leading

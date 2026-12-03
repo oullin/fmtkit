@@ -764,4 +764,22 @@ func WalkRecursive(n int) int {
         assert!(reply.lint.iter().any(|d| d.rule == "naming/max-name-words" && d.message.contains("struct")));
         assert!(reply.lint.iter().any(|d| d.rule == "naming/max-name-words" && d.message.contains("interface")));
     }
+
+    #[test]
+    fn falls_back_on_malformed_go_and_build_tags() {
+        let cases = [
+            "package p\n😀\n",
+            "package p\nvar x = 0x\n",
+            "package p\nvar s = \"\\q\"\n",
+            "package p\nvar r = 'ab'\n",
+            "package p\nvar x\n",
+            "package p\nfunc f() { go g }\n",
+            "package p\nfunc f() { defer g }\n",
+            "//go:build linux\npackage p\n",
+        ];
+
+        for src in cases {
+            assert!(matches!(try_process("bad.go", src.as_bytes(), full_steps(true)), NativeOutcome::Fallback), "expected fallback for: {src:?}");
+        }
+    }
 }

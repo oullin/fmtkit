@@ -325,6 +325,10 @@ impl Parser<'_> {
                     values = self.expr_list()?;
                 }
 
+                if kind == GenKind::Var && ty.is_none() && values.is_empty() {
+                    return Err(());
+                }
+
                 let end = self.prev_end();
 
                 Ok(Spec::Value(ValueSpec { span: ByteSpan::new(start, end), names, ty, values }))
@@ -958,6 +962,11 @@ impl Parser<'_> {
                 self.bump();
 
                 let call = self.expr()?;
+
+                if !matches!(self.arena.expr(call).kind, ExprKind::Call { .. }) {
+                    return Err(());
+                }
+
                 let end = self.arena.expr(call).span.end;
 
                 self.expect_semi()?;
@@ -968,6 +977,11 @@ impl Parser<'_> {
                 self.bump();
 
                 let call = self.expr()?;
+
+                if !matches!(self.arena.expr(call).kind, ExprKind::Call { .. }) {
+                    return Err(());
+                }
+
                 let end = self.arena.expr(call).span.end;
 
                 self.expect_semi()?;
@@ -1100,6 +1114,14 @@ impl Parser<'_> {
     }
 
     fn if_stmt(&mut self) -> Result<StmtId, ()> {
+        self.enter()?;
+        let res = self.if_stmt_inner();
+        self.leave();
+
+        res
+    }
+
+    fn if_stmt_inner(&mut self) -> Result<StmtId, ()> {
         let kw = self.expect(TokenKind::If)?;
         let saved = self.expr_lev;
 
@@ -1378,11 +1400,21 @@ impl Parser<'_> {
             return Err(());
         };
 
+        let mut chain_len = 0usize;
+
         loop {
             let prec = self.kind().precedence();
 
             if prec < min_prec {
                 break;
+            }
+
+            chain_len += 1;
+
+            if chain_len > usize::from(MAX_DEPTH) {
+                self.leave();
+
+                return Err(());
             }
 
             let op = self.bump();
@@ -1401,6 +1433,14 @@ impl Parser<'_> {
     }
 
     fn unary_expr(&mut self) -> Result<ExprId, ()> {
+        self.enter()?;
+        let res = self.unary_expr_inner();
+        self.leave();
+
+        res
+    }
+
+    fn unary_expr_inner(&mut self) -> Result<ExprId, ()> {
         match self.kind() {
             TokenKind::Add | TokenKind::Sub | TokenKind::Not | TokenKind::Xor | TokenKind::And | TokenKind::Tilde => {
                 let op = self.bump();
@@ -1654,6 +1694,14 @@ impl Parser<'_> {
     }
 
     fn composite_lit(&mut self, ty: Option<ExprId>) -> Result<ExprId, ()> {
+        self.enter()?;
+        let res = self.composite_lit_inner(ty);
+        self.leave();
+
+        res
+    }
+
+    fn composite_lit_inner(&mut self, ty: Option<ExprId>) -> Result<ExprId, ()> {
         let lb = self.expect(TokenKind::LBrace)?;
         let saved = self.expr_lev;
 

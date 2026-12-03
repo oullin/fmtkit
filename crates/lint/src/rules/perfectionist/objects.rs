@@ -188,8 +188,7 @@ impl Rule for SortObjects {
 fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeId, entries: Vec<Entry<'_, 'a>>, destructured: bool) -> Vec<Problem> {
     let src = file.src(ctx.source());
     let nodes = ctx.semantic.nodes();
-    let mut items: Vec<Item> = Vec::new();
-    let mut defaults = Vec::new();
+    let mut items: Vec<Item> = Vec::with_capacity(entries.len());
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
 
     let has_groups = options.has_groups();
@@ -213,10 +212,11 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
         } else {
             "unknown".to_owned()
         };
-        let dependency_names = if destructured { unique(property.bound) } else { vec![property.name.clone()] };
+        let dependency_names = if destructured { unique(property.bound) } else { Vec::new() };
         let mut dependencies = Vec::new();
 
-        if !options.experimental
+        if destructured
+            && !options.experimental
             && let Some(default) = property.default
         {
             legacy_dependencies(default, &mut dependencies);
@@ -230,7 +230,6 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
             partition.push(items.len());
         }
 
-        defaults.push(property.default.is_some());
         items.push(Item {
             span,
             name: property.name,
@@ -245,7 +244,7 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
         });
     }
 
-    if options.experimental {
+    if destructured && options.experimental {
         let spans: Vec<Span> = items.iter().map(|item| item.span).collect();
         let ignore = |reference: &deps::Reference<'_>| deferred(nodes, reference.node, spans[reference.referencing], options.ignore_callback.as_ref());
         let referenced = deps::referenced_in_subtree(ctx.semantic, object, &spans, ignore, |_| Vec::new());
@@ -257,13 +256,17 @@ fn sort<'a>(ctx: &Context<'_, 'a>, file: &File, options: &Options, object: NodeI
     let ordering = |ignore_disabled: bool| {
         let by_groups: Vec<usize> = partitions.iter().flat_map(|partition| sorter.sort_by_groups(&items, partition, ignore_disabled, |_, _| false)).collect();
 
-        sort_by_dependencies(&items, &by_groups, ignore_disabled)
+        if destructured { sort_by_dependencies(&items, &by_groups, ignore_disabled) } else { by_groups }
     };
     let all: Vec<usize> = (0..items.len()).collect();
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
     let ordered = ordering(false);
 
-    if items.iter().any(|item| item.disabled) { report.run(&all, &ordered, &ordering(true)) } else { report.run(&all, &ordered, &ordered) }
+    if items.iter().any(|item| item.disabled) {
+        report.run(&all, &ordered, &ordering(true), ctx.fix, ctx.collect_diagnostics)
+    } else {
+        report.run(&all, &ordered, &ordered, ctx.fix, ctx.collect_diagnostics)
+    }
 }
 
 fn unique(names: Vec<String>) -> Vec<String> {

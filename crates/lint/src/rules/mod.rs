@@ -27,6 +27,44 @@ pub mod perf;
 pub mod perfectionist;
 pub mod quality;
 
+/// One piece of a structured replacement across a source range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FixPiece {
+    /// Verbatim slice `source[start..end]` from the original text.
+    Copy(u32, u32),
+    /// Literal replacement text.
+    Literal(String),
+}
+
+/// A safe native fix: either explicit edits or structured slice copies so
+/// nested fixes inside moved ranges can be composed in one pass.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NativeFix {
+    Edits(Vec<Edit>),
+    Pieces { start: u32, end: u32, pieces: Vec<FixPiece> },
+}
+
+impl NativeFix {
+    /// Materialize this fix into plain [`Edit`]s against `source`.
+    pub fn materialize(&self, source: &str) -> Vec<Edit> {
+        match self {
+            Self::Edits(edits) => edits.clone(),
+            Self::Pieces { start, end, pieces } => {
+                let mut text = String::with_capacity(end.saturating_sub(*start) as usize);
+
+                for piece in pieces {
+                    match piece {
+                        FixPiece::Copy(from, to) => text.push_str(source.get(*from as usize..*to as usize).unwrap_or_default()),
+                        FixPiece::Literal(lit) => text.push_str(lit),
+                    }
+                }
+
+                vec![Edit::new(*start, *end, text)]
+            }
+        }
+    }
+}
+
 /// One finding from a native rule, positioned by byte span.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -36,7 +74,7 @@ pub struct Finding {
     /// Optional configured entry name, appended to the diagnostic rule code.
     pub name: Option<String>,
     /// A safe fix: edits against the source the rule saw. Must not overlap.
-    pub fix: Vec<Edit>,
+    pub fix: Option<Rc<NativeFix>>,
 }
 
 /// What a rule can see and report into.
@@ -44,6 +82,10 @@ pub struct Context<'s, 'a> {
     pub semantic: &'s Semantic<'a>,
     /// Repository-relative path, forward slashes.
     pub rel: &'s str,
+    /// Whether the caller wants autofix edits computed.
+    pub fix: bool,
+    /// Whether the caller wants full diagnostic messages formatted.
+    pub collect_diagnostics: bool,
     rule: &'static str,
     findings: &'s mut Vec<Finding>,
     /// Per-file state shared between rules; see [`Context::shared`].
@@ -52,7 +94,11 @@ pub struct Context<'s, 'a> {
 
 impl<'s, 'a> Context<'s, 'a> {
     pub fn new(semantic: &'s Semantic<'a>, rel: &'s str, findings: &'s mut Vec<Finding>) -> Self {
-        Self { semantic, rel, rule: "", findings, shared: FxHashMap::default() }
+        Self::new_with(semantic, rel, findings, true, true)
+    }
+
+    pub fn new_with(semantic: &'s Semantic<'a>, rel: &'s str, findings: &'s mut Vec<Finding>, fix: bool, collect_diagnostics: bool) -> Self {
+        Self { semantic, rel, fix, collect_diagnostics, rule: "", findings, shared: FxHashMap::default() }
     }
 
     /// Per-file state shared by every rule that asks for a `T`: built by `init`
@@ -74,14 +120,20 @@ impl<'s, 'a> Context<'s, 'a> {
     }
 
     pub fn report(&mut self, span: Span, message: impl Into<String>) {
-        self.report_with_fix(span, message, Vec::new());
+        self.report_with_shared_fix(span, message, None);
     }
 
     pub fn report_named(&mut self, span: Span, name: &str, message: &str) {
-        self.findings.push(Finding { rule: self.rule, span, message: message.to_owned(), name: Some(name.to_owned()), fix: Vec::new() });
+        self.findings.push(Finding { rule: self.rule, span, message: message.to_owned(), name: Some(name.to_owned()), fix: None });
     }
 
     pub fn report_with_fix(&mut self, span: Span, message: impl Into<String>, fix: Vec<Edit>) {
+        let fix = (!fix.is_empty()).then(|| Rc::new(NativeFix::Edits(fix)));
+
+        self.report_with_shared_fix(span, message, fix);
+    }
+
+    pub fn report_with_shared_fix(&mut self, span: Span, message: impl Into<String>, fix: Option<Rc<NativeFix>>) {
         self.findings.push(Finding { rule: self.rule, span, message: message.into(), name: None, fix });
     }
 }
@@ -226,13 +278,20 @@ impl Dispatch {
 }
 
 /// Run `rules` over one file using a precomputed [`Dispatch`] table.
-pub fn run_all_dispatched(rules: &[Box<dyn Rule>], dispatch: &Dispatch, semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
+pub fn run_all_dispatched(
+    rules: &[Box<dyn Rule>],
+    dispatch: &Dispatch,
+    semantic: &Semantic<'_>,
+    rel: &str,
+    fix: bool,
+    collect_diagnostics: bool,
+) -> Vec<Finding> {
     if dispatch.active.is_empty() {
         return Vec::new();
     }
 
     let mut findings = Vec::new();
-    let mut ctx = Context::new(semantic, rel, &mut findings);
+    let mut ctx = Context::new_with(semantic, rel, &mut findings, fix, collect_diagnostics);
 
     for &idx in &dispatch.active {
         let rule = &rules[usize::from(idx)];
@@ -261,5 +320,5 @@ pub fn run_all_dispatched(rules: &[Box<dyn Rule>], dispatch: &Dispatch, semantic
 pub fn run_all(rules: &[Box<dyn Rule>], semantic: &Semantic<'_>, rel: &str) -> Vec<Finding> {
     let dispatch = Dispatch::build(rules);
 
-    run_all_dispatched(rules, &dispatch, semantic, rel)
+    run_all_dispatched(rules, &dispatch, semantic, rel, true, true)
 }

@@ -8,11 +8,12 @@ import (
 
 // walk holds what one pass over a file collects for every check.
 type walk struct {
-	fset    *token.FileSet
-	tokFile *token.File
-	limits  Limits
-	out     []Finding
-	strings []*ast.BasicLit
+	fset           *token.FileSet
+	tokFile        *token.File
+	limits         Limits
+	collectStrings bool
+	out            []Finding
+	strings        []*ast.BasicLit
 }
 
 // walker visits a file once for both nesting checks, and collects its string
@@ -38,7 +39,7 @@ type walker struct {
 func (w *walker) Visit(node ast.Node) ast.Visitor {
 	switch n := node.(type) {
 	case *ast.BasicLit:
-		if n.Kind == token.STRING {
+		if w.collectStrings && n.Kind == token.STRING {
 			w.strings = append(w.strings, n)
 		}
 

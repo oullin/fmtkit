@@ -438,6 +438,58 @@ func TestProcessImportFastPathsHandleEdgeCases(t *testing.T) {
 	}
 }
 
+func TestProcessWithScratchAndLazyCheckPaths(t *testing.T) {
+	dir := t.TempDir()
+	small := filepath.Join(dir, "small.go")
+	large := filepath.Join(dir, "large.go")
+	smallSrc := "package sample\n\nfunc run() {\n\tx := 1\n\tif x > 0 {\n\t\treturn\n\t}\n}\n"
+
+	if err := os.WriteFile(small, []byte(smallSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	largeSrc := "package sample\n\n// " + strings.Repeat("a", 70*1024) + "\nfunc big() {}\n"
+
+	if err := os.WriteFile(large, []byte(largeSrc), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var scratch []byte
+
+	steps := allSteps
+	steps.CheckMode = true
+	steps.ReadFromDisk = true
+
+	smallReply := format.ProcessWithScratch(proto.Request{Rel: "small.go", Abs: small, Steps: steps}, &scratch)
+
+	if smallReply.Error != "" || !smallReply.Changed {
+		t.Fatalf("small scratch reply = %#v", smallReply)
+	}
+
+	largeReply := format.ProcessWithScratch(proto.Request{Rel: "large.go", Abs: large, Steps: steps}, &scratch)
+
+	if largeReply.Error != "" || largeReply.Changed {
+		t.Fatalf("large scratch reply = %#v", largeReply)
+	}
+
+	checkSteps := allSteps
+	checkSteps.CheckMode = true
+	checkSteps.Lint = proto.Limits{MaxLineLength: 60, TabWidth: 4}
+
+	litSrc := "package sample\n\nvar items = []string{\n\t\"alpha-one-two\", \"beta-three-four\", \"gamma-five-six\",\n\t\"delta\",\n}\n"
+
+	if reply := process(litSrc, checkSteps); reply.Error != "" || !reply.Changed || len(reply.Lint) != 0 {
+		t.Fatalf("literal check reply = %#v", reply)
+	}
+
+	typeSrc := "package sample\n\nfunc first() {}\n\ntype late struct{}\n"
+	typeReply := process(typeSrc, checkSteps)
+
+	if typeReply.Error != "" || !typeReply.Changed || !slices.Equal(typeReply.Applied, []string{"spacing"}) {
+		t.Fatalf("type-order check reply = %#v", typeReply)
+	}
+}
+
 // BenchmarkProcess runs every step over this package's own source, the
 // workload the profile tasks in scripts/task.sh record.
 func BenchmarkProcess(b *testing.B) {

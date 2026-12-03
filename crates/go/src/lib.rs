@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use fmtkit_core::{ComplexityScore, Diagnostic, VetOutcome};
 
-pub use client::{DEV_VERSION, Helper, Ticket, compatible};
+pub use client::{DEV_VERSION, Helper, StreamReceiver, StreamSender, Ticket, compatible};
 pub use locate::{HELPER_NAME, install_candidates};
 pub use vet::RULE as VET_RULE;
 

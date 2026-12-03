@@ -104,21 +104,31 @@ func (r *typeOrderRewriter) typeOrderViolation(filename string, decl ast.Decl) V
 	}
 }
 
-// rewrite re-parses src — which may already carry the blank lines the inserter
-// added — and splices every type declaration to the front of the file. It parses
-// its own file rather than reusing ctx because it operates on the transformed
-// bytes, and reports whether the declaration order changed.
+// rewrite splices every type declaration to the front of the file, reusing
+// ctx's AST when src is unchanged and contains no embed directives.
 func (r *typeOrderRewriter) rewrite(filename string, src []byte) ([]byte, bool, error) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, src, parseMode)
+	var (
+		fset *token.FileSet
+		file *ast.File
+		err  error
+	)
 
-	if err != nil {
-		return nil, false, err
+	if !r.ctx.hasEmbed && bytes.Equal(src, r.ctx.src) {
+		fset, file = r.ctx.fset, r.ctx.file
+	} else {
+		fset = token.NewFileSet()
+		file, err = parser.ParseFile(fset, filename, src, parseMode)
+
+		if err != nil {
+			return nil, false, err
+		}
+
+		if r.ctx.hasEmbed {
+			attachEmbedDirectiveDocs(file)
+		}
 	}
 
-	attachEmbedDirectiveDocs(file)
-
-	desired := desiredDeclOrder(file)
+	desired := desiredDeclOrder(file, r.ctx.hasEmbed)
 
 	if slices.Equal(file.Decls, desired) {
 		return src, false, nil
@@ -134,6 +144,7 @@ func (r *typeOrderRewriter) rewrite(filename string, src []byte) ([]byte, bool, 
 
 	var out bytes.Buffer
 
+	out.Grow(len(src) + 64)
 	out.Write(bytes.TrimRight(src[:regions[file.Decls[importsEnd]].start], " \t\n"))
 
 	for _, decl := range desired[importsEnd:] {
@@ -167,6 +178,14 @@ func declSourceRegions(decls []ast.Decl, fset *token.FileSet, src []byte) map[as
 	lineStarts := buildLineStarts(src)
 	regions := make(map[ast.Decl]declRegion, len(decls))
 	starts := make([]int, len(decls))
+	tokFile := fset.File(decls[0].Pos())
+	lineOf := func(pos token.Pos) int {
+		if tokFile != nil {
+			return tokFile.Line(pos)
+		}
+
+		return fset.Position(pos).Line
+	}
 
 	for i, decl := range decls {
 		pos := decl.Pos()
@@ -175,12 +194,12 @@ func declSourceRegions(decls []ast.Decl, fset *token.FileSet, src []byte) map[as
 			pos = doc.Pos()
 		}
 
-		start := lineStartOffset(lineStarts, fset.Position(pos).Line)
+		start := lineStartOffset(lineStarts, lineOf(pos))
 
 		// A doc comment group can never reach back past the previous
 		// declaration; clamp defensively so no byte lands in two regions.
 		if i > 0 {
-			prevEnd := lineStartOffset(lineStarts, fset.Position(decls[i-1].End()).Line+1)
+			prevEnd := lineStartOffset(lineStarts, lineOf(decls[i-1].End())+1)
 
 			start = max(start, prevEnd)
 		}
@@ -197,7 +216,7 @@ func declSourceRegions(decls []ast.Decl, fset *token.FileSet, src []byte) map[as
 			// The last declaration ends at the line after its body, not at EOF:
 			// trailing comments and blank lines beyond it are the file's, not the
 			// declaration's, so they must not travel when this declaration moves.
-			end = min(lineStartOffset(lineStarts, fset.Position(decl.End()).Line+1), len(src))
+			end = min(lineStartOffset(lineStarts, lineOf(decl.End())+1), len(src))
 		}
 
 		regions[decl] = declRegion{start: starts[i], end: end}
@@ -242,9 +261,14 @@ func topLevelDeclBlocks(file *ast.File) []declBlock {
 	return blocks
 }
 
-func desiredDeclOrder(file *ast.File) []ast.Decl {
-	blocks := topLevelDeclBlocks(file)
+func desiredDeclOrder(file *ast.File, hasEmbed bool) []ast.Decl {
 	importsEnd := leadingImportDeclsEnd(file.Decls)
+
+	if !hasEmbed {
+		return desiredPlainDeclOrder(file.Decls, importsEnd)
+	}
+
+	blocks := topLevelDeclBlocks(file)
 	preservedImports := map[ast.Decl]struct{}{}
 
 	reordered := make([]ast.Decl, 0, len(blocks))
@@ -287,6 +311,25 @@ func desiredDeclOrder(file *ast.File) []ast.Decl {
 	}
 
 	flush()
+
+	return reordered
+}
+
+func desiredPlainDeclOrder(decls []ast.Decl, importsEnd int) []ast.Decl {
+	reordered := make([]ast.Decl, 0, len(decls))
+	reordered = append(reordered, decls[:importsEnd]...)
+
+	for _, decl := range decls[importsEnd:] {
+		if isTypeDecl(decl) {
+			reordered = append(reordered, decl)
+		}
+	}
+
+	for _, decl := range decls[importsEnd:] {
+		if !isTypeDecl(decl) {
+			reordered = append(reordered, decl)
+		}
+	}
 
 	return reordered
 }

@@ -295,6 +295,26 @@ impl Helper {
         Ok(done_rx)
     }
 
+    /// Start streaming small requests (e.g. `read_from_disk` requests) to the
+    /// helper as they are discovered, flushing in small chunks so workers begin
+    /// immediately without waiting for the full file list.
+    pub fn start_stream(&self) -> Result<(StreamSender, StreamReceiver), GoError> {
+        {
+            let state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+        }
+
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
+
+        Ok((
+            StreamSender { shared: Arc::clone(&self.shared), outbox: self.outbox.clone(), done_tx, buf: Vec::with_capacity(16 << 10), queued: 0, sent: 0 },
+            StreamReceiver { rx: done_rx },
+        ))
+    }
+
     /// Ask the helper to exit and wait for it. Requests already submitted are
     /// answered first.
     pub fn shutdown(mut self) -> Result<(), GoError> {
@@ -364,6 +384,84 @@ impl Drop for Helper {
 
         join(self.writer.take());
         join(self.reader.take());
+    }
+}
+
+/// Feeds requests into an active [`Helper`] stream, flushing in chunks.
+pub struct StreamSender {
+    shared: Arc<Shared>,
+    outbox: Option<Sender<Vec<u8>>>,
+    done_tx: Sender<(usize, Answer)>,
+    buf: Vec<u8>,
+    queued: usize,
+    sent: usize,
+}
+
+impl StreamSender {
+    const CHUNK_BYTES: usize = 32 << 10;
+    const CHUNK_FILES: usize = 32;
+
+    /// Queue one request and return its zero-based stream index.
+    pub fn push(&mut self, request: Request) -> Result<usize, GoError> {
+        let index = self.sent;
+        let id = {
+            let mut state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+
+            let id = state.allocate_id();
+
+            state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::Batch(index, self.done_tx.clone()) });
+
+            id
+        };
+
+        proto::encode(&Frame { id, message: Message::Process(request) }, &mut self.buf);
+        self.sent += 1;
+        self.queued += 1;
+
+        if self.buf.len() >= Self::CHUNK_BYTES || self.queued >= Self::CHUNK_FILES {
+            self.flush();
+        }
+
+        Ok(index)
+    }
+
+    /// Flush any buffered requests and return the total number sent.
+    pub fn finish(mut self) -> usize {
+        self.flush();
+
+        self.sent
+    }
+
+    fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(Self::CHUNK_BYTES));
+
+        self.queued = 0;
+
+        if let Some(outbox) = &self.outbox {
+            let _ = outbox.send(chunk);
+        }
+    }
+}
+
+/// Receives `(index, reply)` completions from [`Helper::start_stream`].
+pub struct StreamReceiver {
+    rx: Receiver<(usize, Answer)>,
+}
+
+impl StreamReceiver {
+    /// Block until the next streamed reply arrives.
+    pub fn recv(&self) -> Result<(usize, Reply), GoError> {
+        let (index, answer) = self.rx.recv().map_err(|_| GoError::Crashed("the helper client went away".into()))?;
+
+        Ok((index, answer?))
     }
 }
 

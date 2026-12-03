@@ -25,11 +25,21 @@ type Result struct {
 	Formatted  []byte
 	Fset       *token.FileSet
 	File       *ast.File
+	// Changed reports whether Formatted differs from src (even when Formatted
+	// is lazily omitted by ApplyWithOptions in check mode).
+	Changed bool
 	// PureBlankLines is true when Formatted differs from src solely by
-	// inserting blank lines at line starts that do not sit adjacent to any
-	// comment (so gofmt idempotency on src implies gofmt idempotency on
-	// Formatted, and imports are untouched).
+	// inserting blank lines that cannot alter gofmt comment alignment.
 	PureBlankLines bool
+	// PreservesGofmt is true when gofmt idempotency on src implies gofmt
+	// idempotency on Formatted and imports are untouched.
+	PreservesGofmt bool
+	// GofmtClean is true when Formatted is guaranteed to be gofmt-formatted
+	// (because spacing ended with format.Source) and imports are untouched.
+	GofmtClean bool
+	// Materialize builds Formatted lazily when ApplyWithOptions skipped eager
+	// rewriting in check mode.
+	Materialize func() ([]byte, error)
 }
 
 // New returns the built-in spacing rule.
@@ -64,6 +74,13 @@ func (r Rule) Apply(path string, src []byte) ([]Violation, []byte, error) {
 // ApplyWithInfo is Apply, returning the initial parsed FileSet and AST of src
 // and whether the rewrite was purely comment-free blank-line insertions.
 func (r Rule) ApplyWithInfo(path string, src []byte) (Result, error) {
+	return r.ApplyWithOptions(path, src, false)
+}
+
+// ApplyWithOptions is ApplyWithInfo; when checkMode is true and the only
+// rewrite is pure blank-line insertions, Formatted is left nil and can be
+// materialized lazily via Result.Materialize if a later step needs it.
+func (r Rule) ApplyWithOptions(path string, src []byte, checkMode bool) (Result, error) {
 	ctx, err := newFileContext(path, src)
 
 	if err != nil {
@@ -80,6 +97,31 @@ func (r Rule) ApplyWithInfo(path string, src []byte) (Result, error) {
 	embedViolations := embeds.analyze(path)
 	violations := joinViolations(gapViolations, litViolations, typeViolations, embedViolations)
 
+	nearInline := len(inserter.insertions) > 0 && insertionsNearInlineComments(ctx.src, inserter.insertions)
+	pureCandidate := len(inserter.insertions) > 0 &&
+		len(literals.edits) == 0 &&
+		len(typeViolations) == 0 &&
+		!ctx.hasEmbed &&
+		!nearInline
+
+	if checkMode {
+		lazy, ok := lazyCheckResult(
+			path,
+			ctx,
+			inserter,
+			literals,
+			typeOrder,
+			violations,
+			typeViolations,
+			pureCandidate,
+			nearInline,
+		)
+
+		if ok {
+			return lazy, nil
+		}
+	}
+
 	formatted, reordered, err := applySpacingRewrites(
 		path,
 		ctx,
@@ -95,19 +137,87 @@ func (r Rule) ApplyWithInfo(path string, src []byte) (Result, error) {
 		return Result{}, err
 	}
 
-	pureBlankLines := len(inserter.insertions) > 0 &&
-		len(literals.edits) == 0 &&
-		!reordered &&
-		!ctx.hasEmbed &&
-		!insertionsNearComments(ctx.src, inserter.insertions)
+	pureBlankLines := pureCandidate && !reordered
 
 	return Result{
 		Violations:     violations,
 		Formatted:      formatted,
 		Fset:           ctx.fset,
 		File:           ctx.file,
+		Changed:        !bytes.Equal(formatted, ctx.src),
 		PureBlankLines: pureBlankLines,
+		PreservesGofmt: pureBlankLines,
 	}, nil
+}
+
+func lazyCheckResult(
+	path string,
+	ctx *fileContext,
+	inserter *blankLineInserter,
+	literals *literalItemSplitter,
+	typeOrder *typeOrderRewriter,
+	violations []Violation,
+	typeViolations []Violation,
+	pureCandidate bool,
+	nearInline bool,
+) (Result, bool) {
+	if pureCandidate {
+		return Result{
+			Violations:     violations,
+			Fset:           ctx.fset,
+			File:           ctx.file,
+			Changed:        true,
+			PureBlankLines: true,
+			PreservesGofmt: true,
+			Materialize: func() ([]byte, error) {
+				return applyEdits(ctx.src, inserter.edits()), nil
+			},
+		}, true
+	}
+
+	if len(literals.edits) > 0 && len(typeViolations) == 0 && !ctx.hasEmbed {
+		return Result{
+			Violations: violations,
+			Fset:       ctx.fset,
+			File:       ctx.file,
+			Changed:    true,
+			GofmtClean: true,
+			Materialize: func() ([]byte, error) {
+				formatted := applyEdits(ctx.src, inserter.edits(), literals.edits)
+
+				return format.Source(formatted)
+			},
+		}, true
+	}
+
+	typeOnly := len(typeViolations) > 0 &&
+		len(literals.edits) == 0 &&
+		!ctx.hasEmbed &&
+		!nearInline &&
+		!declsHaveAdjacentLines(ctx)
+
+	if typeOnly {
+		return Result{
+			Violations:     violations,
+			Fset:           ctx.fset,
+			File:           ctx.file,
+			Changed:        true,
+			PreservesGofmt: true,
+			Materialize: func() ([]byte, error) {
+				formatted := ctx.src
+
+				if len(inserter.insertions) > 0 {
+					formatted = applyEdits(ctx.src, inserter.edits())
+				}
+
+				reordered, _, err := typeOrder.rewrite(path, formatted)
+
+				return reordered, err
+			},
+		}, true
+	}
+
+	return Result{}, false
 }
 
 func scanGapsAndLiterals(
@@ -217,12 +327,10 @@ func applySpacingRewrites(
 	return formatted, reordered, nil
 }
 
-// insertionsNearComments reports whether any blank-line insertion offset has a
-// comment marker ("//" or "/*") on its immediately preceding or following line.
-// Inserting a blank line between two lines that both carry inline comments can
-// change gofmt's tabwriter comment alignment, so such files take the full
-// gofmt re-parse path.
-func insertionsNearComments(src []byte, insertions map[int]struct{}) bool {
+// insertionsNearInlineComments reports whether any blank-line insertion sits
+// between two lines that both carry inline trailing comments (the only case
+// where adding a blank line can alter gofmt's tabwriter comment alignment).
+func insertionsNearInlineComments(src []byte, insertions map[int]struct{}) bool {
 	for offset := range insertions {
 		if offset < 0 || offset > len(src) {
 			return true
@@ -237,8 +345,8 @@ func insertionsNearComments(src []byte, insertions map[int]struct{}) bool {
 
 		prevStart := bytes.LastIndexByte(src[:prevEnd], '\n') + 1
 
-		if hasCommentMarker(src[prevStart:prevEnd]) {
-			return true
+		if !hasInlineComment(src[prevStart:prevEnd]) {
+			continue
 		}
 
 		// Following line: from offset up to the next newline.
@@ -248,7 +356,7 @@ func insertionsNearComments(src []byte, insertions map[int]struct{}) bool {
 			nextEnd = offset + nl
 		}
 
-		if hasCommentMarker(src[offset:nextEnd]) {
+		if hasInlineComment(src[offset:nextEnd]) {
 			return true
 		}
 	}
@@ -256,6 +364,38 @@ func insertionsNearComments(src []byte, insertions map[int]struct{}) bool {
 	return false
 }
 
-func hasCommentMarker(line []byte) bool {
-	return bytes.Contains(line, []byte("//")) || bytes.Contains(line, []byte("/*"))
+// hasInlineComment reports whether line has non-whitespace code before a
+// comment marker ("//" or "/*"). Standalone full-line comments are never
+// column-aligned with adjacent lines by gofmt's tabwriter.
+func hasInlineComment(line []byte) bool {
+	trimmed := bytes.TrimSpace(line)
+
+	if len(trimmed) == 0 || bytes.HasPrefix(trimmed, []byte("//")) || bytes.HasPrefix(trimmed, []byte("/*")) {
+		return false
+	}
+
+	return bytes.Contains(trimmed, []byte("//")) || bytes.Contains(trimmed, []byte("/*"))
+}
+
+// declsHaveAdjacentLines reports whether any two non-import top-level
+// declarations sit on consecutive lines, where inserting a blank line between
+// them can break gofmt's cross-declaration alignment.
+func declsHaveAdjacentLines(ctx *fileContext) bool {
+	decls := ctx.file.Decls
+	importsEnd := leadingImportDeclsEnd(decls)
+
+	for i := importsEnd + 1; i < len(decls); i++ {
+		prevEnd := ctx.tokFile.Line(decls[i-1].End())
+		curPos := decls[i].Pos()
+
+		if doc := declDocComment(decls[i]); doc != nil && doc.Pos() < curPos {
+			curPos = doc.Pos()
+		}
+
+		if ctx.tokFile.Line(curPos) <= prevEnd+1 {
+			return true
+		}
+	}
+
+	return false
 }

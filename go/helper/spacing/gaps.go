@@ -1,7 +1,6 @@
 package spacing
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -610,28 +609,46 @@ func lineStartOffset(starts []int, line int) int {
 // offset keeps that order; src itself is returned when there is nothing to
 // insert.
 func applyEdits(src []byte, sets ...map[int]string) []byte {
-	edits := map[int]string{}
+	totalEdits := 0
 
 	for _, set := range sets {
-		for offset, text := range set {
-			edits[offset] += text
-		}
+		totalEdits += len(set)
 	}
 
-	if len(edits) == 0 {
+	if totalEdits == 0 {
 		return src
 	}
 
-	var out bytes.Buffer
+	var edits map[int]string
+
+	if len(sets) == 1 {
+		edits = sets[0]
+	} else {
+		edits = make(map[int]string, totalEdits)
+
+		for _, set := range sets {
+			for offset, text := range set {
+				edits[offset] += text
+			}
+		}
+	}
+
+	extra := 0
+
+	for _, text := range edits {
+		extra += len(text)
+	}
+
+	out := make([]byte, 0, len(src)+extra)
 	last := 0
 
 	for _, offset := range slices.Sorted(maps.Keys(edits)) {
-		out.Write(src[last:offset])
-		out.WriteString(edits[offset])
+		out = append(out, src[last:offset]...)
+		out = append(out, edits[offset]...)
 		last = offset
 	}
 
-	out.Write(src[last:])
+	out = append(out, src[last:]...)
 
-	return out.Bytes()
+	return out
 }

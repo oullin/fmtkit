@@ -10,7 +10,10 @@ import (
 	"syscall"
 )
 
-const readBufSize = 64 * 1024
+const (
+	readBufSize    = 64 * 1024
+	maxScratchSize = 512 * 1024
+)
 
 var (
 	// Limit concurrent open/read/close syscalls to avoid APFS/VFS lock
@@ -26,9 +29,10 @@ var (
 	}
 )
 
-// readFileFast reads path without an extra fstat syscall or second EOF read
-// for files smaller than readBufSize.
-func readFileFast(path string) ([]byte, error) {
+// readFileInto reads path without an extra fstat syscall or second EOF read for
+// files smaller than the buffer. When scratch is non-nil, its backing array is
+// reused directly so small files allocate zero bytes on the heap.
+func readFileInto(path string, scratch *[]byte) ([]byte, error) {
 	readSem <- struct{}{}
 
 	defer func() { <-readSem }()
@@ -39,28 +43,50 @@ func readFileFast(path string) ([]byte, error) {
 		return nil, err
 	}
 
-	bufPtr := readBufPool.Get().(*[]byte)
-	buf := *bufPtr
+	var (
+		bufPtr *[]byte
+		buf    []byte
+	)
+
+	if scratch != nil {
+		if cap(*scratch) < readBufSize {
+			*scratch = make([]byte, readBufSize)
+		}
+
+		buf = (*scratch)[:cap(*scratch)]
+	} else {
+		bufPtr = readBufPool.Get().(*[]byte)
+		buf = *bufPtr
+	}
+
 	n, err := readOnce(fd, buf)
 
 	if err != nil {
-		readBufPool.Put(bufPtr)
+		if bufPtr != nil {
+			readBufPool.Put(bufPtr)
+		}
+
 		_ = syscall.Close(fd)
 
 		return nil, err
 	}
 
 	if n < len(buf) {
+		_ = syscall.Close(fd)
+
+		if scratch != nil {
+			return buf[:n], nil
+		}
+
 		out := make([]byte, n)
 		copy(out, buf[:n])
 		readBufPool.Put(bufPtr)
-		_ = syscall.Close(fd)
 
 		return out, nil
 	}
 
-	// File is at least readBufSize bytes: hand the fd to os.NewFile and read
-	// the remainder.
+	// File is at least len(buf) bytes: hand the fd to os.NewFile and read the
+	// remainder.
 	file := os.NewFile(uintptr(fd), path)
 
 	defer func() { _ = file.Close() }()
@@ -68,7 +94,9 @@ func readFileFast(path string) ([]byte, error) {
 	rest, err := io.ReadAll(file)
 
 	if err != nil {
-		readBufPool.Put(bufPtr)
+		if bufPtr != nil {
+			readBufPool.Put(bufPtr)
+		}
 
 		return nil, err
 	}
@@ -76,7 +104,12 @@ func readFileFast(path string) ([]byte, error) {
 	out := make([]byte, n+len(rest))
 	copy(out, buf[:n])
 	copy(out[n:], rest)
-	readBufPool.Put(bufPtr)
+
+	if bufPtr != nil {
+		readBufPool.Put(bufPtr)
+	} else if len(out) <= maxScratchSize {
+		*scratch = out
+	}
 
 	return out, nil
 }

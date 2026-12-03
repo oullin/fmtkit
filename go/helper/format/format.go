@@ -34,12 +34,16 @@ type tree struct {
 type pipelineState struct {
 	req            proto.Request
 	current        []byte
+	materialize    func() ([]byte, error)
+	spacingChanged bool
 	reply          proto.Reply
 	origFset       *token.FileSet
 	origFile       *ast.File
 	curFset        *token.FileSet
 	curFile        *ast.File
 	pureBlankLines bool
+	preservesGofmt bool
+	gofmtClean     bool
 	gofmtRan       bool
 }
 
@@ -50,8 +54,15 @@ type pipelineState struct {
 // error as "<step>: <cause>", the original source as its output, and whatever
 // earlier steps reported.
 func Process(req proto.Request) proto.Reply {
+	return ProcessWithScratch(req, nil)
+}
+
+// ProcessWithScratch is Process, reusing scratch as the read buffer when
+// ReadFromDisk is enabled. The returned reply may alias scratch until the next
+// call with the same buffer.
+func ProcessWithScratch(req proto.Request, scratch *[]byte) proto.Reply {
 	if req.Steps.ReadFromDisk {
-		reply, done := loadFromDisk(&req)
+		reply, done := loadFromDisk(&req, scratch)
 
 		if done {
 			return reply
@@ -75,8 +86,8 @@ func Process(req proto.Request) proto.Reply {
 	return st.finalize()
 }
 
-func loadFromDisk(req *proto.Request) (proto.Reply, bool) {
-	data, err := readFileFast(req.Abs)
+func loadFromDisk(req *proto.Request, scratch *[]byte) (proto.Reply, bool) {
+	data, err := readFileInto(req.Abs, scratch)
 
 	if err != nil {
 		return proto.Reply{Error: fmt.Sprintf("read: %v", err)}, true
@@ -91,12 +102,27 @@ func loadFromDisk(req *proto.Request) (proto.Reply, bool) {
 	return proto.Reply{}, false
 }
 
+func (st *pipelineState) ensureCurrent() ([]byte, error) {
+	if st.materialize != nil {
+		data, err := st.materialize()
+
+		if err != nil {
+			return nil, err
+		}
+
+		st.current = data
+		st.materialize = nil
+	}
+
+	return st.current, nil
+}
+
 func (st *pipelineState) runSpacing() (string, error) {
 	if !st.req.Steps.Spacing {
 		return "", nil
 	}
 
-	res, err := spacing.New().ApplyWithInfo(st.req.Rel, st.current)
+	res, err := spacing.New().ApplyWithOptions(st.req.Rel, st.current, st.req.Steps.CheckMode)
 
 	if err != nil {
 		return "spacing", err
@@ -116,10 +142,18 @@ func (st *pipelineState) runSpacing() (string, error) {
 		}
 	}
 
-	if !bytes.Equal(res.Formatted, st.current) {
-		st.current = res.Formatted
+	if res.Changed {
+		st.spacingChanged = true
 		st.reply.Applied = append(st.reply.Applied, "spacing")
 		st.pureBlankLines = res.PureBlankLines
+		st.preservesGofmt = res.PreservesGofmt
+		st.gofmtClean = res.GofmtClean
+
+		if res.Materialize != nil {
+			st.materialize = res.Materialize
+		} else {
+			st.current = res.Formatted
+		}
 	} else {
 		st.curFset, st.curFile = res.Fset, res.File
 	}
@@ -132,9 +166,15 @@ func (st *pipelineState) runGofmtStep() (string, error) {
 		return "", nil
 	}
 
-	// When spacing only inserted blank lines away from comments, check gofmt
-	// on the already-parsed original AST first to save a second parse.
-	if st.pureBlankLines && st.origFile != nil {
+	if st.gofmtClean {
+		st.gofmtRan = true
+
+		return "", nil
+	}
+
+	// When spacing preserves gofmt idempotency, check gofmt on the already-parsed
+	// original AST first to avoid materializing and re-parsing.
+	if st.preservesGofmt && st.origFile != nil {
 		origFmt, _, _, err := runGofmt(st.req.Source, st.origFset, st.origFile, st.req.Steps.CheckMode)
 
 		if err == nil && bytes.Equal(origFmt, st.req.Source) {
@@ -144,8 +184,14 @@ func (st *pipelineState) runGofmtStep() (string, error) {
 		}
 	}
 
+	current, err := st.ensureCurrent()
+
+	if err != nil {
+		return "spacing", err
+	}
+
 	preserve := st.req.Steps.CheckMode && st.curFile == st.origFile
-	formatted, fset, file, err := runGofmt(st.current, st.curFset, st.curFile, preserve)
+	formatted, fset, file, err := runGofmt(current, st.curFset, st.curFile, preserve)
 
 	if err != nil {
 		return "gofmt", err
@@ -163,7 +209,7 @@ func (st *pipelineState) runGoimportsStep() (string, error) {
 	}
 
 	skip := !st.req.Steps.ResolveImports &&
-		st.pureBlankLines &&
+		(st.preservesGofmt || st.gofmtClean) &&
 		st.gofmtRan &&
 		st.curFile == nil &&
 		st.origFile != nil &&
@@ -173,8 +219,14 @@ func (st *pipelineState) runGoimportsStep() (string, error) {
 		return "", nil
 	}
 
+	current, err := st.ensureCurrent()
+
+	if err != nil {
+		return "spacing", err
+	}
+
 	preserve := st.req.Steps.CheckMode && st.curFile == st.origFile
-	formatted, fset, file, err := runGoimports(st.req, st.current, st.curFset, st.curFile, st.gofmtRan, preserve)
+	formatted, fset, file, err := runGoimports(st.req, current, st.curFset, st.curFile, st.gofmtRan, preserve)
 
 	if err != nil {
 		return "goimports", err
@@ -206,21 +258,27 @@ func (st *pipelineState) acceptFormatted(step string, formatted []byte, fset *to
 }
 
 func (st *pipelineState) finalize() proto.Reply {
-	changed := !bytes.Equal(st.current, st.req.Source)
+	changed := st.materialize != nil || !bytes.Equal(st.current, st.req.Source)
 	st.reply.Changed = changed
 
 	if st.req.Steps.CheckMode && changed {
 		return st.finalizeCheckChanged()
 	}
 
-	final := newTreeWithAST(st.req, st.current, st.curFset, st.curFile)
+	current, err := st.ensureCurrent()
+
+	if err != nil {
+		return failed(st.reply, st.req, "spacing", err)
+	}
+
+	final := newTreeWithAST(st.req, current, st.curFset, st.curFile)
 
 	if step, err := st.scoreAndLint(final, false); err != nil {
 		return failed(st.reply, st.req, step, err)
 	}
 
 	if !st.req.Steps.CheckMode {
-		st.reply.Output = st.current
+		st.reply.Output = current
 	}
 
 	return st.reply
@@ -275,23 +333,29 @@ func (st *pipelineState) scoreAndLint(target *tree, checkChanged bool) (string, 
 }
 
 func (st *pipelineState) formattedClearsLineLength() (bool, error) {
+	current, err := st.ensureCurrent()
+
+	if err != nil {
+		return false, err
+	}
+
 	limits := lint.Limits{
 		MaxLineLength: int(st.req.Steps.Lint.MaxLineLength),
 		TabWidth:      int(st.req.Steps.Lint.TabWidth),
 	}
 
-	if !lint.HasLongLine(st.current, limits.MaxLineLength, limits.TabWidth) {
+	if !lint.HasLongLine(current, limits.MaxLineLength, limits.TabWidth) {
 		return true, nil
 	}
 
-	fmtTree := newTreeWithAST(st.req, st.current, st.curFset, st.curFile)
+	fmtTree := newTreeWithAST(st.req, current, st.curFset, st.curFile)
 	ffset, ffile, err := fmtTree.parse()
 
 	if err != nil {
 		return false, err
 	}
 
-	return len(lint.CheckFile(ffset, ffile, st.current, limits)) == 0, nil
+	return len(lint.CheckFile(ffset, ffile, current, limits)) == 0, nil
 }
 
 func onlyLineLength(found []proto.Violation) bool {

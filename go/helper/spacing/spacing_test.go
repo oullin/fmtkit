@@ -1932,3 +1932,87 @@ func TestHasCommaSkipsBlockComments(t *testing.T) {
 		}
 	}
 }
+
+func TestApplyWithOptionsCheckModeLazyPaths(t *testing.T) {
+	rule := New()
+	cases := []struct {
+		name           string
+		src            string
+		wantPure       bool
+		wantPreserves  bool
+		wantGofmtClean bool
+		wantLazy       bool
+	}{
+		{
+			name:          "pure blank lines",
+			src:           "package p\n\nfunc f() {\n\tx := 1\n\tif x > 0 {\n\t\treturn\n\t}\n}\n",
+			wantPure:      true,
+			wantPreserves: true,
+			wantLazy:      true,
+		},
+		{
+			name:           "literal split",
+			src:            "package p\n\nvar xs = []int{\n\t1, 2,\n\t3,\n}\n",
+			wantGofmtClean: true,
+			wantLazy:       true,
+		},
+		{
+			name:          "type order without adjacent decls",
+			src:           "package p\n\nfunc f() {\n\tx := 1\n\tif x > 0 {\n\t\treturn\n\t}\n}\n\ntype T struct{}\n",
+			wantPreserves: true,
+			wantLazy:      true,
+		},
+		{
+			name: "type order with adjacent decls falls back to eager",
+			src:  "package p\n\nfunc a() int { return 1 }\nfunc b() int { return 2 }\n\ntype T struct{}\n",
+		},
+		{
+			name: "inline comments on both sides of gap fall back to eager",
+			src:  "package p\n\nfunc f() {\n\tx := 1 // a\n\tif x > 0 { // b\n\t\treturn\n\t}\n}\n",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eager, err := rule.ApplyWithInfo("sample.go", []byte(tc.src))
+
+			if err != nil {
+				t.Fatalf("eager: %v", err)
+			}
+
+			lazy, err := rule.ApplyWithOptions("sample.go", []byte(tc.src), true)
+
+			if err != nil {
+				t.Fatalf("lazy: %v", err)
+			}
+
+			flagsMatch := lazy.PureBlankLines == tc.wantPure &&
+				lazy.PreservesGofmt == tc.wantPreserves &&
+				lazy.GofmtClean == tc.wantGofmtClean
+
+			if !flagsMatch {
+				t.Fatalf("flags = (%v,%v,%v), want (%v,%v,%v)",
+					lazy.PureBlankLines, lazy.PreservesGofmt, lazy.GofmtClean,
+					tc.wantPure, tc.wantPreserves, tc.wantGofmtClean)
+			}
+
+			if (lazy.Materialize != nil) != tc.wantLazy {
+				t.Fatalf("materialize = %v, want %v", lazy.Materialize != nil, tc.wantLazy)
+			}
+
+			got := lazy.Formatted
+
+			if lazy.Materialize != nil {
+				got, err = lazy.Materialize()
+
+				if err != nil {
+					t.Fatalf("materialize: %v", err)
+				}
+			}
+
+			if string(got) != string(eager.Formatted) {
+				t.Fatalf("materialized differs:\ngot:\n%s\nwant:\n%s", got, eager.Formatted)
+			}
+		})
+	}
+}

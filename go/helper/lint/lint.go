@@ -70,18 +70,19 @@ func CheckFile(fset *token.FileSet, file *ast.File, src []byte, limits Limits) [
 	}
 
 	tf := fset.File(file.Pos())
+	hasLongLine := limits.MaxLineLength > 0 && HasLongLine(src, limits.MaxLineLength, limits.TabWidth)
 
-	if limits.MaxDepth <= 0 && limits.MaxNestedFuncs <= 0 && !HasLongLine(src, limits.MaxLineLength, limits.TabWidth) {
+	if limits.MaxDepth <= 0 && limits.MaxNestedFuncs <= 0 && !hasLongLine {
 		return nil
 	}
 
-	w := &walk{fset: fset, tokFile: tf, limits: limits}
+	w := &walk{fset: fset, tokFile: tf, limits: limits, collectStrings: hasLongLine}
 
 	ast.Walk(&walker{walk: w}, file)
 
 	out := w.out
 
-	if limits.MaxLineLength > 0 && HasLongLine(src, limits.MaxLineLength, limits.TabWidth) {
+	if hasLongLine {
 		out = append(out, lineLength(fset, file, src, limits, w.strings)...)
 	}
 

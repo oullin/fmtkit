@@ -38,9 +38,9 @@ func main() {
 	}
 
 	debug.SetGCPercent(-1)
-	debug.SetMemoryLimit(512 << 20)
+	debug.SetMemoryLimit(1 << 30)
 
-	if err := serve(os.Stdin, os.Stdout, runtime.GOMAXPROCS(0), format.Process); err != nil {
+	if err := serveWorkers(os.Stdin, os.Stdout, runtime.GOMAXPROCS(0), nil); err != nil {
 		fmt.Fprintf(os.Stderr, "fmtkit-go-helper: %v\n", err)
 		os.Exit(1)
 	}
@@ -51,6 +51,10 @@ func main() {
 // in completion order, tagged with their request id. It returns once every
 // accepted request has been answered.
 func serve(in io.Reader, out io.Writer, workers int, handle handler) error {
+	return serveWorkers(in, out, workers, handle)
+}
+
+func serveWorkers(in io.Reader, out io.Writer, workers int, handle handler) error {
 	reader := bufio.NewReaderSize(in, 256<<10)
 	frame, err := proto.ReadFrame(reader)
 
@@ -89,8 +93,18 @@ func serve(in io.Reader, out io.Writer, workers int, handle handler) error {
 
 	for range max(workers, 1) {
 		pool.Go(func() {
+			worker := handle
+
+			if worker == nil {
+				var scratch []byte
+
+				worker = func(req proto.Request) proto.Reply {
+					return format.ProcessWithScratch(req, &scratch)
+				}
+			}
+
 			for j := range jobs {
-				replies <- proto.EncodeReplyFrame(j.id, run(handle, j.req))
+				replies <- proto.EncodeReplyFrame(j.id, run(worker, j.req))
 			}
 		})
 	}

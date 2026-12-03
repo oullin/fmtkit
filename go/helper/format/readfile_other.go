@@ -4,6 +4,6 @@ package format
 
 import "os"
 
-func readFileFast(path string) ([]byte, error) {
+func readFileInto(path string, _ *[]byte) ([]byte, error) {
 	return os.ReadFile(path)
 }

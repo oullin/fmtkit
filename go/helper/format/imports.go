@@ -71,7 +71,7 @@ func runGofmt(
 		ast.SortImports(fset, file)
 	}
 
-	formatted, err := printFile(fset, file, len(src))
+	formatted, err := printFile(fset, file, src)
 
 	if err != nil {
 		return nil, nil, nil, err
@@ -129,11 +129,11 @@ func runGoimports(
 	return formatted, nil, nil, err
 }
 
-func printFile(fset *token.FileSet, file *ast.File, hint int) ([]byte, error) {
+func printFile(fset *token.FileSet, file *ast.File, src []byte) ([]byte, error) {
 	buf := printBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 
-	if cap := hint + hint/8 + 64; buf.Cap() < cap {
+	if cap := len(src) + len(src)/8 + 64; buf.Cap() < cap {
 		buf.Grow(cap)
 	}
 
@@ -143,6 +143,12 @@ func printFile(fset *token.FileSet, file *ast.File, hint int) ([]byte, error) {
 		printBufPool.Put(buf)
 
 		return nil, err
+	}
+
+	if bytes.Equal(buf.Bytes(), src) {
+		printBufPool.Put(buf)
+
+		return src, nil
 	}
 
 	out := bytes.Clone(buf.Bytes())

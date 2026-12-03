@@ -117,49 +117,124 @@ fn is_local(target: &str) -> bool {
     target == "." || target == ".." || target.starts_with("./") || target.starts_with("../") || Path::new(target).is_absolute() || target.starts_with('\\')
 }
 
-/// Past this many files, their metadata is read on [`STATTERS`] threads.
-const PARALLEL: usize = 512;
-
+/// Threads reading directory trees and file metadata in parallel.
 const STATTERS: usize = 4;
 
 /// Every file `go` could read under `dir`, with its metadata, sorted. `None`
 /// when a directory cannot be listed.
 fn stamps(dir: &Path) -> Option<Vec<(PathBuf, fs::Metadata)>> {
-    let mut rels = Vec::new();
-    let mut pending = vec![PathBuf::new()];
+    let top_entries: Vec<fs::DirEntry> = fs::read_dir(dir).ok()?.collect::<Result<_, _>>().ok()?;
+    let mut files = Vec::new();
+    let mut subdirs = Vec::new();
 
-    while let Some(rel) = pending.pop() {
-        for entry in fs::read_dir(dir.join(&rel)).ok()? {
-            let entry = entry.ok()?;
-            let child = rel.join(entry.file_name());
+    for entry in top_entries {
+        let ft = entry.file_type().ok()?;
+        let name = entry.file_name();
+        let child = PathBuf::from(&name);
 
-            if !entry.file_type().ok()?.is_dir() {
-                rels.push(child);
-            } else if !skipped_dir(&entry.file_name().to_string_lossy()) && !dir.join(&child).join("go.mod").is_file() {
-                pending.push(child);
+        if ft.is_dir() {
+            if !skipped_dir(&name.to_string_lossy()) {
+                subdirs.push(child);
+            }
+        } else if ft.is_symlink() {
+            if let Ok(meta) = fs::metadata(dir.join(&child)) {
+                files.push((child, meta));
+            }
+        } else if let Ok(meta) = entry.metadata() {
+            files.push((child, meta));
+        }
+    }
+
+    if subdirs.len() >= STATTERS {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failed = std::sync::atomic::AtomicBool::new(false);
+        let parts: Vec<Vec<(PathBuf, fs::Metadata)>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..STATTERS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut local = Vec::new();
+
+                        loop {
+                            let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+                            let Some(start) = subdirs.get(idx) else {
+                                break;
+                            };
+
+                            if !walk_subdir(dir, start.clone(), &mut local) {
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+
+                                break;
+                            }
+                        }
+
+                        local
+                    })
+                })
+                .collect();
+
+            workers.into_iter().map(|w| w.join().unwrap_or_else(|p| std::panic::resume_unwind(p))).collect()
+        });
+
+        if failed.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+
+        for part in parts {
+            files.extend(part);
+        }
+    } else {
+        for sub in subdirs {
+            if !walk_subdir(dir, sub, &mut files) {
+                return None;
             }
         }
     }
 
-    // A symbolic link is stamped as what it points to; a dangling one is
-    // left out, as `go` cannot read it.
-    let stat = |rels: &[PathBuf]| -> Vec<(PathBuf, fs::Metadata)> {
-        rels.iter().filter_map(|rel| fs::metadata(dir.join(rel)).ok().map(|meta| (rel.clone(), meta))).collect()
-    };
-
-    let mut files = if rels.len() > PARALLEL {
-        std::thread::scope(|scope| {
-            let parts: Vec<_> = rels.chunks(rels.len().div_ceil(STATTERS)).map(|part| scope.spawn(move || stat(part))).collect();
-
-            parts.into_iter().flat_map(|part| part.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))).collect()
-        })
-    } else {
-        stat(&rels)
-    };
-
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0));
 
     Some(files)
+}
+
+/// Walk one non-root subdirectory `start` under `dir`, skipping nested modules
+/// (directories containing a `go.mod` file) and directories `go` skips.
+fn walk_subdir(dir: &Path, start: PathBuf, files: &mut Vec<(PathBuf, fs::Metadata)>) -> bool {
+    let mut pending = vec![start];
+
+    while let Some(rel) = pending.pop() {
+        let Ok(rd) = fs::read_dir(dir.join(&rel)) else {
+            return false;
+        };
+        let Ok(entries) = rd.collect::<Result<Vec<fs::DirEntry>, _>>() else {
+            return false;
+        };
+
+        if entries.iter().any(|entry| entry.file_name() == "go.mod" && entry.file_type().is_ok_and(|ft| ft.is_file())) {
+            continue;
+        }
+
+        for entry in entries {
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            let name = entry.file_name();
+            let child = rel.join(&name);
+
+            if ft.is_dir() {
+                if !skipped_dir(&name.to_string_lossy()) {
+                    pending.push(child);
+                }
+            } else if ft.is_symlink() {
+                if let Ok(meta) = fs::metadata(dir.join(&child)) {
+                    files.push((child, meta));
+                }
+            } else if let Ok(meta) = entry.metadata() {
+                files.push((child, meta));
+            }
+        }
+    }
+
+    true
 }
 
 /// The variables `go` reads, sorted by name.

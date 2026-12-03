@@ -115,27 +115,29 @@ fn skipped(reason: &str) -> VetOutcome {
     VetOutcome { skipped: Some(reason.to_owned()), ..VetOutcome::default() }
 }
 
-/// Vet one module, unless `memo` holds a pass for exactly its inputs. A clean
-/// run over settled inputs is remembered.
+/// Vet one module, unless `memo` holds a cached outcome for exactly its inputs.
+/// A clean pass or deterministic positioned diagnostics over settled inputs are
+/// remembered.
 fn vet_module(go: &Path, root: &Path, module: &ModuleRun, gowork_set: bool, share: usize, memo: Option<&dyn VetMemo>) -> Vec<Diagnostic> {
     let inputs = memo.and_then(|memo| Some((memo, inputs::fingerprint(go, module)?)));
 
     if let Some((memo, inputs)) = &inputs
-        && memo.passed(&inputs.key)
+        && let Some(cached) = memo.get(&inputs.key)
     {
-        return Vec::new();
+        return cached;
     }
 
     let output = invoke(go, module, gowork_set, share);
+    let (found, cacheable) = diagnostics_checked(root, &module.dir, output);
 
     if let Some((memo, inputs)) = inputs
         && inputs.settled
-        && output.as_ref().is_ok_and(|output| output.status.success())
+        && cacheable
     {
-        memo.pass(inputs.key);
+        memo.put(inputs.key, &found);
     }
 
-    diagnostics(root, &module.dir, output)
+    found
 }
 
 /// `go vet` over the module's packages, running at most `share` build
@@ -300,17 +302,19 @@ fn unquote(text: &str) -> String {
     text.trim().trim_matches(|c| c == '"' || c == '`').to_owned()
 }
 
-/// Turn one module's `go vet` result into diagnostics. A clean exit has none.
-fn diagnostics(root: &Path, module: &Path, output: std::io::Result<Output>) -> Vec<Diagnostic> {
+/// Turn one module's `go vet` result into diagnostics and report whether the
+/// result is deterministic and safe to cache (clean pass or positioned vet
+/// diagnostics with no unparsed failure lines).
+fn diagnostics_checked(root: &Path, module: &Path, output: std::io::Result<Output>) -> (Vec<Diagnostic>, bool) {
     let module_file = rel_slash(root, &module.join("go.mod"));
 
     let output = match output {
         Ok(output) => output,
-        Err(e) => return vec![diagnostic(module_file, 0, 0, format!("could not run go vet: {e}"))],
+        Err(e) => return (vec![diagnostic(module_file, 0, 0, format!("could not run go vet: {e}"))], false),
     };
 
     if output.status.success() {
-        return Vec::new();
+        return (Vec::new(), true);
     }
 
     let text = format!("{}{}", String::from_utf8_lossy(&output.stderr), String::from_utf8_lossy(&output.stdout));
@@ -318,11 +322,20 @@ fn diagnostics(root: &Path, module: &Path, output: std::io::Result<Output>) -> V
 
     if !unparsed.is_empty() {
         found.push(diagnostic(module_file, 0, 0, format!("go vet failed:\n{}", unparsed.join("\n"))));
-    } else if found.is_empty() {
-        found.push(diagnostic(module_file, 0, 0, format!("go vet failed: {}", output.status)));
+        return (found, false);
     }
 
-    found
+    if found.is_empty() {
+        found.push(diagnostic(module_file, 0, 0, format!("go vet failed: {}", output.status)));
+        return (found, false);
+    }
+
+    (found, true)
+}
+
+/// Turn one module's `go vet` result into diagnostics. A clean exit has none.
+fn diagnostics(root: &Path, module: &Path, output: std::io::Result<Output>) -> Vec<Diagnostic> {
+    diagnostics_checked(root, module, output).0
 }
 
 /// Split vet output into positioned diagnostics and the lines that carry no

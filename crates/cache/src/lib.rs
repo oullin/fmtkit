@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 use std::time::{Duration, SystemTime};
 
-use fmtkit_core::{FileOutcome, Mode};
+use fmtkit_core::{Diagnostic, FileOutcome, Mode};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
@@ -45,7 +45,7 @@ pub const BUDGET: usize = 200_000;
 pub const SETTLE: Duration = Duration::from_secs(2);
 
 /// Leads every store file; bump it when the layout changes.
-const MAGIC: &[u8; 8] = b"fmtkit\x02\x03";
+const MAGIC: &[u8; 8] = b"fmtkit\x02\x04";
 
 const SHARDS: usize = 16;
 
@@ -95,12 +95,16 @@ struct Store {
     dirty: AtomicBool,
 }
 
+type VetEntry = ([u8; 32], Box<[u8]>);
+
 struct Tables {
     outcomes: Shards<Slot>,
     /// Path key to the stamp the path had and the content key it held then.
     stamps: Shards<(Stamp, Key)>,
     /// Least recently used first.
     marks: Mutex<Vec<[u8; 32]>>,
+    /// Cached `go vet` outcomes (least recently used first), postcard-encoded `Vec<wire::Finding>`.
+    vet: Mutex<Vec<VetEntry>>,
 }
 
 struct Shards<V>([RwLock<FxHashMap<[u8; 32], V>>; SHARDS]);
@@ -122,6 +126,8 @@ struct Stored<'a> {
     entries: Vec<([u8; 32], &'a [u8])>,
     stamps: Vec<([u8; 32], Stamp, [u8; 32])>,
     marks: Vec<[u8; 32]>,
+    #[serde(borrow)]
+    vet: Vec<([u8; 32], &'a [u8])>,
 }
 
 impl Cache {
@@ -344,6 +350,65 @@ impl Cache {
         store.dirty.store(true, Ordering::Relaxed);
     }
 
+    /// Look up a cached `go vet` outcome for `key`. Thread-safe.
+    pub fn get_vet(&self, key: &Key) -> Option<Vec<Diagnostic>> {
+        let store = self.store.as_ref()?;
+        let mut vet = store.tables().vet.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = vet.iter().position(|(k, _)| *k == key.0)?;
+        let entry = vet.remove(at);
+        let diagnostics = if entry.1.is_empty() {
+            Vec::new()
+        } else {
+            let decoded = postcard::from_bytes::<Vec<wire::Finding>>(&entry.1).ok()?;
+
+            decoded.into_iter().map(Diagnostic::from).collect()
+        };
+
+        vet.push(entry);
+
+        Some(diagnostics)
+    }
+
+    /// Store a settled `go vet` outcome for `key`, keeping at most [`MARKS`]
+    /// most recently used entries. Thread-safe.
+    pub fn put_vet(&self, key: Key, diagnostics: &[Diagnostic]) {
+        let Some(store) = &self.store else {
+            return;
+        };
+
+        let encoded: Box<[u8]> = if diagnostics.is_empty() {
+            Box::new([])
+        } else {
+            let findings: Vec<wire::Finding> = diagnostics.iter().map(wire::Finding::from).collect();
+            let Ok(bytes) = postcard::to_stdvec(&findings) else {
+                return;
+            };
+
+            bytes.into_boxed_slice()
+        };
+
+        let mut vet = store.tables().vet.lock().unwrap_or_else(PoisonError::into_inner);
+
+        if let Some(at) = vet.iter().position(|(k, _)| *k == key.0) {
+            if *vet[at].1 == *encoded {
+                let entry = vet.remove(at);
+
+                vet.push(entry);
+
+                return;
+            }
+
+            vet.remove(at);
+        }
+
+        vet.push((key.0, encoded));
+
+        let excess = vet.len().saturating_sub(MARKS);
+
+        vet.drain(..excess);
+        store.dirty.store(true, Ordering::Relaxed);
+    }
+
     /// Persist what changed since the store was read or last flushed. When
     /// the store has grown past its budget, the entries no run used since the
     /// last flush are dropped, here and on disk.
@@ -433,7 +498,9 @@ impl Tables {
         stamps.sort_unstable_by_key(|entry| entry.0);
 
         let marks = self.marks.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let stored = Stored { version: fmtkit_core::VERSION, entries, stamps, marks };
+        let vet_guard = self.vet.lock().unwrap_or_else(PoisonError::into_inner);
+        let vet: Vec<([u8; 32], &[u8])> = vet_guard.iter().map(|(key, bytes)| (*key, &**bytes)).collect();
+        let stored = Stored { version: fmtkit_core::VERSION, entries, stamps, marks, vet };
         let mut bytes = MAGIC.to_vec();
 
         bytes.extend(postcard::to_stdvec(&stored).map_err(io::Error::other)?);
@@ -444,7 +511,7 @@ impl Tables {
     /// Read a store file. A missing, foreign, corrupt, or other-version file
     /// reads as empty.
     fn load(path: &Path) -> Self {
-        let mut tables = Self { outcomes: Shards::empty(), stamps: Shards::empty(), marks: Mutex::default() };
+        let mut tables = Self { outcomes: Shards::empty(), stamps: Shards::empty(), marks: Mutex::default(), vet: Mutex::default() };
 
         let Ok(bytes) = fs::read(path) else {
             return tables;
@@ -462,6 +529,9 @@ impl Tables {
             return tables;
         }
 
+        tables.outcomes.reserve(stored.entries.len() / SHARDS + 16);
+        tables.stamps.reserve(stored.stamps.len() / SHARDS + 16);
+
         for (key, encoded) in stored.entries {
             tables.outcomes.insert(key, Slot { encoded: encoded.into(), used: AtomicBool::new(false) });
         }
@@ -471,6 +541,7 @@ impl Tables {
         }
 
         *tables.marks.get_mut().unwrap_or_else(PoisonError::into_inner) = stored.marks;
+        *tables.vet.get_mut().unwrap_or_else(PoisonError::into_inner) = stored.vet.into_iter().map(|(k, b)| (k, b.into())).collect();
 
         tables
     }
@@ -479,6 +550,12 @@ impl Tables {
 impl<V> Shards<V> {
     fn empty() -> Self {
         Self(std::array::from_fn(|_| RwLock::default()))
+    }
+
+    fn reserve(&mut self, per_shard: usize) {
+        for shard in &mut self.0 {
+            shard.get_mut().unwrap_or_else(PoisonError::into_inner).reserve(per_shard);
+        }
     }
 
     fn insert(&mut self, key: [u8; 32], value: V) {
@@ -786,5 +863,42 @@ mod tests {
         cache.flush().unwrap();
 
         assert!(Cache::open_in(dir.path(), root, [0; 32]).get(&old).is_some());
+    }
+
+    #[test]
+    fn caches_vet_diagnostics_with_lru_eviction() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = Path::new("/repo");
+        let key = |n: usize| Key(blake3::hash(&n.to_le_bytes()).into());
+        let diag = |n: usize| Diagnostic {
+            rule: "vet".into(),
+            file: format!("f{n}.go"),
+            line: u32::try_from(n + 1).unwrap(),
+            column: 2,
+            message: format!("msg {n}"),
+            severity: fmtkit_core::Severity::Error,
+        };
+        let cache = Cache::open_in(dir.path(), root, [0; 32]);
+
+        assert_eq!(cache.get_vet(&key(0)), None);
+
+        for n in 0..MARKS {
+            cache.put_vet(key(n), &[diag(n)]);
+        }
+
+        // Touch entry 0 so entry 1 is evicted when one more is added.
+        assert_eq!(cache.get_vet(&key(0)), Some(vec![diag(0)]));
+
+        cache.put_vet(key(MARKS), &[]);
+        cache.flush().unwrap();
+
+        let reopened = Cache::open_in(dir.path(), root, [0; 32]);
+
+        assert_eq!(reopened.get_vet(&key(0)), Some(vec![diag(0)]));
+        assert_eq!(reopened.get_vet(&key(1)), None);
+        assert_eq!(reopened.get_vet(&key(MARKS)), Some(Vec::new()));
+        assert_eq!(Cache::disabled().get_vet(&key(0)), None);
+
+        Cache::disabled().put_vet(key(0), &[diag(0)]);
     }
 }

@@ -21,7 +21,7 @@ pub(crate) struct Outcome {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Finding {
+pub(crate) struct Finding {
     rule: String,
     file: String,
     line: u32,

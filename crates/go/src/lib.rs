@@ -54,6 +54,10 @@ pub struct Steps {
     pub package_stutter: bool,
     /// The `go/*` nesting and line-length checks; all off by default.
     pub lint: Limits,
+    /// Check mode: omit output bytes and report complexity/lint against input on change.
+    pub check_mode: bool,
+    /// Read source bytes from `abs` directly on the helper's worker pool.
+    pub read_from_disk: bool,
 }
 
 /// Limits for the report-only `go/*` checks. A zero limit turns its check off.
@@ -97,6 +101,10 @@ pub struct Reply {
     pub lint: Vec<Diagnostic>,
     /// The file could not be processed (a syntax error, usually).
     pub error: Option<String>,
+    /// Whether formatting changed the input.
+    pub changed: bool,
+    /// Whether the file carries a generated marker (when `read_from_disk` is set).
+    pub generated: bool,
 }
 
 /// Which packages `go vet` checks.
@@ -123,12 +131,24 @@ pub fn vet(root: &Path, targets: &VetTargets, memo: Option<&dyn VetMemo>, jobs: 
     vet::run(root, targets, memo, jobs)
 }
 
-/// Remembers the `go vet` runs that passed, by the digest of everything the
-/// run read, so an identical run can be skipped.
+/// Remembers `go vet` outcomes by the digest of everything the run read, so an
+/// identical run can be skipped.
 pub trait VetMemo: Sync {
     /// Whether a run with these inputs passed before.
     fn passed(&self, key: &[u8; 32]) -> bool;
 
     /// Record that a run with these inputs passed.
     fn pass(&self, key: [u8; 32]);
+
+    /// Cached diagnostics for a settled run with these inputs, if any.
+    fn get(&self, key: &[u8; 32]) -> Option<Vec<Diagnostic>> {
+        self.passed(key).then(Vec::new)
+    }
+
+    /// Record a settled run's deterministic diagnostics (empty for a clean pass).
+    fn put(&self, key: [u8; 32], diagnostics: &[Diagnostic]) {
+        if diagnostics.is_empty() {
+            self.pass(key);
+        }
+    }
 }

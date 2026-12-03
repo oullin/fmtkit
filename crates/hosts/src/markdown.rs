@@ -98,10 +98,51 @@ struct Splice {
     body: String,
 }
 
+/// Conservative fast scan for any fenced code block whose info string starts
+/// with a language tag [`Embedded::from_tag`] recognises. Never has false
+/// negatives, allowing [`format_fences`] to skip re-parsing documents with no
+/// script or style fences.
+pub(crate) fn has_supported_fence(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i + 2 < bytes.len() {
+        let ch = bytes[i];
+
+        if (ch == b'`' || ch == b'~') && bytes[i + 1] == ch && bytes[i + 2] == ch {
+            i += 3;
+
+            while i < bytes.len() && bytes[i] == ch {
+                i += 1;
+            }
+
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+
+            let start = i;
+
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'`' | b'~') {
+                i += 1;
+            }
+
+            if i > start && Embedded::from_tag(&text[start..i]).is_some() {
+                return true;
+            }
+
+            continue;
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
 /// Format every script and style fence of a printed document. `None` when no
 /// fence changed; otherwise the new text and the steps that changed it.
 fn format_fences(printed: &str, options: &TsFormat, scripts: ScriptFormatter<'_>) -> Option<(String, Vec<&'static str>)> {
-    if !printed.contains("```") && !printed.contains("~~~") {
+    if !has_supported_fence(printed) {
         return None;
     }
 

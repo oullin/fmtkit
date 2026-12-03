@@ -36,7 +36,7 @@ pub(super) struct Inputs {
 pub(super) fn fingerprint(go: &Path, module: &ModuleRun) -> Option<Inputs> {
     let go_mod = fs::read_to_string(module.dir.join("go.mod")).ok()?;
 
-    if in_workspace(module) || replaces_locally(&go_mod) {
+    if in_workspace(module) || replaces_locally(&go_mod) || module.dir.join("vendor").is_dir() || has_overlay_flag() {
         return None;
     }
 
@@ -70,6 +70,12 @@ pub(super) fn fingerprint(go: &Path, module: &ModuleRun) -> Option<Inputs> {
     let newest = files.iter().map(|(_, meta)| modified(meta)).max().unwrap_or(0);
 
     Some(Inputs { key: *hasher.finalize().as_bytes(), settled: newest < settled })
+}
+
+/// Whether `GOFLAGS` passes `-overlay`, which can map module files to backing
+/// files outside the fingerprinted tree.
+fn has_overlay_flag() -> bool {
+    std::env::var("GOFLAGS").is_ok_and(|flags| flags.contains("-overlay"))
 }
 
 /// Whether `go` builds `module` in workspace mode, where other modules on

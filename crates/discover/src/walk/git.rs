@@ -255,25 +255,35 @@ where
         let filter_early = self.memory.is_none();
 
         for entry in entries {
-            let (Ok(kind), Some(name)) = (entry.file_type(), entry.file_name().to_str().map(str::to_owned)) else {
+            let Ok(kind) = entry.file_type() else {
                 continue;
             };
-
             let is_dir = kind.is_dir();
 
             if !(is_dir || kind.is_file()) {
                 continue;
             }
 
-            if !is_dir && filter_early && !self.filter.wants_filename(&name) {
+            let file_name = entry.file_name();
+            let Some(name) = file_name.to_str() else {
                 continue;
+            };
+
+            if filter_early {
+                if is_dir && matches!(name, ".git" | "node_modules" | "vendor") {
+                    continue;
+                }
+
+                if !is_dir && !self.filter.wants_filename(name) {
+                    continue;
+                }
             }
 
             if self.ignored(layers.as_deref(), &entry.path(), is_dir) {
                 continue;
             }
 
-            if is_dir { listing.dirs.push(name) } else { listing.files.push(name) }
+            if is_dir { listing.dirs.push(name.to_owned()) } else { listing.files.push(name.to_owned()) }
         }
 
         Some((listing, layers))

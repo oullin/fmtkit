@@ -10,8 +10,8 @@ mod type_aware_lane;
 mod write;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{OnceLock, mpsc};
 use std::thread;
 use std::time::SystemTime;
 
@@ -136,7 +136,6 @@ impl Session {
         let config_hash = config.hash();
         let selected = selected_lanes(&options.scope);
         let lints = selected.contains(&Lane::Ts);
-        let eager_go = !options.cache && selected.contains(&Lane::Go) && options.root.join("go.mod").is_file();
 
         if self.linter.as_ref().is_some_and(|(built_for, _)| *built_for != config_hash) {
             self.linter = None;
@@ -174,83 +173,45 @@ impl Session {
 
         repository.next_run(now);
 
+        let jobs = options.jobs.max(1);
+        let (_, pool) = match self.pool.take() {
+            Some((threads, pool)) if threads == jobs => self.pool.insert((threads, pool)),
+            _ => self.pool.insert((jobs, rayon::ThreadPoolBuilder::new().num_threads(jobs).build().map_err(|e| EngineError::Pool(e.to_string()))?)),
+        };
+
         let Stores { cache, memory, .. } = &*stores;
         let cache_warm = options.cache && cache.path().is_some_and(Path::exists);
         let can_defer_linter = cache_warm && config.lint.type_aware.is_none() && config.lint.rules.is_empty();
         let eager_linter = lints && self.linter.is_none() && !can_defer_linter && (!options.cache || options.scope.all || !options.scope.paths.is_empty());
 
-        let (discovery, built, streamed_go) = discover_and_load(config, options, cache, memory.as_ref(), repository, eager_linter, eager_go);
-
+        let (discovery, built) = discover_and_load(config, options, cache, memory.as_ref(), repository, eager_linter);
         let discovery = discovery?;
         let (go_files, mut script_files): (Vec<SourceFile>, Vec<SourceFile>) = discovery.files.iter().cloned().partition(|f| f.lang == Lang::Go);
 
         progress.start(discovery.files.len());
 
-        // A linter no file needs is kept for a later run; a failure to build
-        // one matters only to a run that needs it.
-        let failed = match built {
-            Some(Ok(linter)) => {
-                self.linter = Some((config_hash, linter));
-
-                None
-            }
-            Some(Err(e)) => Some(e),
-            None => None,
-        };
-
-        let has_lintable = script_files.iter().any(|f| f.lang.is_lintable());
-
-        if has_lintable && self.linter.is_none() && !can_defer_linter {
-            self.linter = Some((
-                config_hash,
-                match failed {
-                    Some(e) => return Err(e.into()),
-                    None => Linter::new(&config.lint)?,
-                },
-            ));
-        }
-
-        let linter_slot = if !has_lintable {
-            None
-        } else if let Some((_, linter)) = &self.linter {
-            Some(LinterSlot::Ready(linter))
-        } else {
-            Some(LinterSlot::Lazy { config: &config.lint, cell: Box::new(OnceLock::new()) })
-        };
+        let linter_slot = prepare_linter(config, config_hash, &mut self.linter, built, &script_files, can_defer_linter)?;
 
         let (mut scripts, go, vet, types, to_check) = if script_files.is_empty() && go_files.is_empty() {
-            if let Some(Ok(streamed)) = streamed_go {
-                let _ = go_lane::collect_streamed(&Run { config, mode: options.mode, cache, linter: None, progress }, streamed);
-            }
-
             let vet = vet_for(config, options, cache, &discovery, &go_files);
 
             (Vec::new(), None, vet, None, Vec::new())
         } else {
-            let jobs = options.jobs.max(1);
-            let (_, pool) = match self.pool.take() {
-                Some((threads, pool)) if threads == jobs => self.pool.insert((threads, pool)),
-                _ => self.pool.insert((jobs, rayon::ThreadPoolBuilder::new().num_threads(jobs).build().map_err(|e| EngineError::Pool(e.to_string()))?)),
-            };
-
-            if !options.cache && script_files.len() > jobs {
-                // Schedule the largest scripts first on cold runs using the
-                // size hint already loaded from the git index (zero syscalls),
-                // so slow stragglers start at t=0.
+            if (!options.cache || !cache_warm) && script_files.len() > jobs {
                 script_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size));
             }
 
-            run_lanes(config, options, cache, linter_slot.as_ref(), progress, &discovery, &go_files, &script_files, streamed_go, pool)?
+            run_lanes(config, options, cache, linter_slot.as_ref(), progress, &discovery, &go_files, &script_files, pool)?
         };
-
-        if let Some(types) = types {
-            type_aware_lane::merge(&mut scripts, &to_check, types?);
-        }
 
         if let Some(LinterSlot::Lazy { cell, .. }) = linter_slot
             && let Some(Ok(linter)) = cell.into_inner()
         {
             self.linter = Some((config_hash, linter));
+        }
+
+        if let Some(types) = types {
+            type_aware_lane::merge(&mut scripts, &to_check, types?);
         }
 
         let go = go.transpose()?.unwrap_or_default();
@@ -329,10 +290,48 @@ impl Stores {
     }
 }
 
-/// Overlap loading the outcome cache, directory memory, linter, and (when
-/// uncached with the Go lane selected) streaming discovered `.go` files into
-/// `fmtkit-go-helper` while discovery walks the tree.
-#[allow(clippy::type_complexity)]
+fn prepare_linter<'a>(
+    config: &'a Config,
+    config_hash: [u8; 32],
+    slot: &'a mut Option<([u8; 32], Linter)>,
+    built: Option<Result<Linter, LintError>>,
+    script_files: &[SourceFile],
+    can_defer_linter: bool,
+) -> Result<Option<LinterSlot<'a>>, EngineError> {
+    let failed = match built {
+        Some(Ok(linter)) => {
+            *slot = Some((config_hash, linter));
+
+            None
+        }
+        Some(Err(e)) => Some(e),
+        None => None,
+    };
+
+    let has_lintable = script_files.iter().any(|f| f.lang.is_lintable());
+
+    if has_lintable && slot.is_none() && !can_defer_linter {
+        *slot = Some((
+            config_hash,
+            match failed {
+                Some(e) => return Err(e.into()),
+                None => Linter::new(&config.lint)?,
+            },
+        ));
+    }
+
+    let linter_slot = if !has_lintable {
+        None
+    } else if let Some((_, linter)) = slot.as_ref() {
+        Some(LinterSlot::Ready(linter))
+    } else {
+        Some(LinterSlot::Lazy { config: &config.lint, cell: Box::new(OnceLock::new()) })
+    };
+
+    Ok(linter_slot)
+}
+
+/// Overlap loading the outcome cache, directory memory, and linter with discovery.
 fn discover_and_load(
     config: &Config,
     options: &Options,
@@ -340,8 +339,7 @@ fn discover_and_load(
     memory: Option<&Memory>,
     repository: &mut Repository,
     eager_linter: bool,
-    eager_go: bool,
-) -> (Result<Discovery, fmtkit_discover::DiscoverError>, Option<Result<Linter, LintError>>, Option<Result<go_lane::Streamed, GoError>>) {
+) -> (Result<Discovery, fmtkit_discover::DiscoverError>, Option<Result<Linter, LintError>>) {
     thread::scope(|s| {
         s.spawn(|| cache.load());
 
@@ -351,26 +349,9 @@ fn discover_and_load(
             s.spawn(|| memory.load());
         }
 
-        if eager_go {
-            let (go_tx, go_rx) = mpsc::channel::<SourceFile>();
-            let go_helper = options.go_helper.as_deref();
-            let mode = options.mode;
-            let feeder = s.spawn(move || go_lane::stream_from_channel(config, mode, go_helper, &go_rx));
-            let sink = |file: &SourceFile| {
-                if file.lang == Lang::Go {
-                    let _ = go_tx.send(file.clone());
-                }
-            };
-            let discovery = fmtkit_discover::discover_with_sink(&options.root, &options.scope, &config.files, memory, repository, Some(&sink));
+        let discovery = fmtkit_discover::discover_with(&options.root, &options.scope, &config.files, memory, repository);
 
-            drop(go_tx);
-
-            (discovery, linter.map(join), Some(join(feeder)))
-        } else {
-            let discovery = fmtkit_discover::discover_with(&options.root, &options.scope, &config.files, memory, repository);
-
-            (discovery, linter.map(join), None)
-        }
+        (discovery, linter.map(join))
     })
 }
 
@@ -412,7 +393,6 @@ fn run_lanes(
     discovery: &Discovery,
     go_files: &[SourceFile],
     script_files: &[SourceFile],
-    streamed_go: Option<Result<go_lane::Streamed, GoError>>,
     pool: &rayon::ThreadPool,
 ) -> Result<LaneOutputs, EngineError> {
     let ready_linter = match linter_slot {
@@ -435,13 +415,7 @@ fn run_lanes(
 
     let (scripts, go, vet, types) = thread::scope(|s| {
         let vet = s.spawn(|| vet_for(config, options, cache, discovery, go_files));
-        let go = (!go_files.is_empty()).then(|| {
-            s.spawn(|| match streamed_go {
-                Some(Ok(streamed)) => go_lane::collect_streamed(&state, streamed),
-                Some(Err(err)) => Err(err),
-                None => go_lane::process(&state, options.go_helper.as_deref(), None, go_files, pool),
-            })
-        });
+        let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, options.go_helper.as_deref(), None, go_files, pool)));
         let types = tsrs.as_ref().filter(|_| beside).map(|tsrs| s.spawn(|| type_aware(tsrs)));
         let scripts: Vec<FileOutcome> = if script_files.is_empty() {
             Vec::new()

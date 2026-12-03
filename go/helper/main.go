@@ -37,8 +37,13 @@ func main() {
 		return
 	}
 
-	debug.SetGCPercent(-1)
-	debug.SetMemoryLimit(1 << 30)
+	if os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(1 << 30)
+
+		if os.Getenv("GOGC") == "" {
+			debug.SetGCPercent(-1)
+		}
+	}
 
 	if err := serveWorkers(os.Stdin, os.Stdout, runtime.GOMAXPROCS(0), nil); err != nil {
 		fmt.Fprintf(os.Stderr, "fmtkit-go-helper: %v\n", err)

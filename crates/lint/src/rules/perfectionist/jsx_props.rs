@@ -91,7 +91,7 @@ impl Rule for SortJsxProps {
                 && options.when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id()))
         });
         let file = File::new(ctx, &self.base.directive);
-        let problems = sort(source, &file, options, element);
+        let problems = sort(source, &file, options, element, ctx.fix, ctx.collect_diagnostics);
 
         emit(ctx, problems);
     }
@@ -105,7 +105,7 @@ fn attribute_name(name: &JSXAttributeName<'_>) -> String {
     }
 }
 
-fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>) -> Vec<Problem> {
+fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>, want_fix: bool, want_message: bool) -> Vec<Problem> {
     let src = file.src(text);
     let mut items: Vec<Item> = Vec::new();
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
@@ -155,9 +155,9 @@ fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>) ->
             if has_disabled {
                 let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-                report.run(partition, &ordered, &excluding)
+                report.run(partition, &ordered, &excluding, want_fix, want_message)
             } else {
-                report.run(partition, &ordered, &ordered)
+                report.run(partition, &ordered, &ordered, want_fix, want_message)
             }
         })
         .collect()

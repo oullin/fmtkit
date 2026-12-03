@@ -26,7 +26,7 @@ impl RelayImports {
     fn from_semantic(semantic: &Semantic<'_>) -> Self {
         let mut names = Vec::new();
 
-        if !semantic.source_text().contains("react-relay/hooks.js") {
+        if !semantic.source_text().contains("react-relay/hooks.js") && !semantic.source_text().contains('\\') {
             return Self(names);
         }
 
@@ -56,7 +56,7 @@ impl ReactEffectImports {
     fn from_semantic(semantic: &Semantic<'_>) -> Self {
         let mut names = Vec::new();
 
-        if !semantic.source_text().contains("react") {
+        if !semantic.source_text().contains("react") && !semantic.source_text().contains('\\') {
             return Self(names);
         }
 

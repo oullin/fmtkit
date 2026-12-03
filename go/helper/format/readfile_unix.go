@@ -59,7 +59,7 @@ func readFileInto(path string, scratch *[]byte) ([]byte, error) {
 		buf = *bufPtr
 	}
 
-	n, err := readOnce(fd, buf)
+	total, eof, err := readUntilEOF(fd, buf)
 
 	if err != nil {
 		if bufPtr != nil {
@@ -71,15 +71,15 @@ func readFileInto(path string, scratch *[]byte) ([]byte, error) {
 		return nil, err
 	}
 
-	if n < len(buf) {
+	if eof {
 		_ = syscall.Close(fd)
 
 		if scratch != nil {
-			return buf[:n], nil
+			return buf[:total], nil
 		}
 
-		out := make([]byte, n)
-		copy(out, buf[:n])
+		out := make([]byte, total)
+		copy(out, buf[:total])
 		readBufPool.Put(bufPtr)
 
 		return out, nil
@@ -101,9 +101,9 @@ func readFileInto(path string, scratch *[]byte) ([]byte, error) {
 		return nil, err
 	}
 
-	out := make([]byte, n+len(rest))
-	copy(out, buf[:n])
-	copy(out[n:], rest)
+	out := make([]byte, total+len(rest))
+	copy(out, buf[:total])
+	copy(out[total:], rest)
 
 	if bufPtr != nil {
 		readBufPool.Put(bufPtr)
@@ -122,6 +122,26 @@ func openReadOnly(path string) (int, error) {
 			return fd, err
 		}
 	}
+}
+
+func readUntilEOF(fd int, buf []byte) (int, bool, error) {
+	total := 0
+
+	for total < len(buf) {
+		n, err := readOnce(fd, buf[total:])
+
+		if err != nil {
+			return total, false, err
+		}
+
+		if n == 0 {
+			return total, true, nil
+		}
+
+		total += n
+	}
+
+	return total, false, nil
 }
 
 func readOnce(fd int, buf []byte) (int, error) {

@@ -216,12 +216,14 @@ impl Text {
             (0, _) => {}
             (line, 0) => {
                 self.out.push_str("line ");
-                let _ = write!(self.out, "{line}");
+                push_u32(&mut self.out, line);
                 self.out.push_str(": ");
             }
             (line, column) => {
                 self.out.push_str("line ");
-                let _ = write!(self.out, "{line}:{column}");
+                push_u32(&mut self.out, line);
+                self.out.push(':');
+                push_u32(&mut self.out, column);
                 self.out.push_str(": ");
             }
         }
@@ -251,5 +253,24 @@ impl Text {
         }
 
         false
+    }
+}
+
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+
+    loop {
+        i -= 1;
+        buf[i] = b'0' + u8::try_from(n % 10).unwrap_or(0);
+        n /= 10;
+
+        if n == 0 {
+            break;
+        }
+    }
+
+    if let Ok(s) = std::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
     }
 }

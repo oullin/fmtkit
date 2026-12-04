@@ -253,6 +253,14 @@ where
         };
 
         let filter_early = self.memory.is_none();
+        let mut rel_buf = String::with_capacity(rel.len() + 32);
+
+        if !rel.is_empty() {
+            rel_buf.push_str(rel);
+            rel_buf.push('/');
+        }
+
+        let base_len = rel_buf.len();
 
         for entry in entries {
             let Ok(kind) = entry.file_type() else {
@@ -277,6 +285,17 @@ where
                 if !is_dir && !self.filter.wants_filename(name) {
                     continue;
                 }
+
+                rel_buf.truncate(base_len);
+                rel_buf.push_str(name);
+
+                if is_dir {
+                    if !self.filter.enters(&rel_buf) {
+                        continue;
+                    }
+                } else if !(self.keep)(&rel_buf) {
+                    continue;
+                }
             }
 
             if self.ignored(layers.as_deref(), &entry.path(), is_dir) {
@@ -291,7 +310,13 @@ where
 
     /// The decision of `layer` alone on `path`, if it has one.
     fn decided(&self, layer: &Layer, path: &Path, is_dir: bool) -> Option<bool> {
-        match self.layer_matcher(layer).matched(path, is_dir) {
+        let matcher = self.layer_matcher(layer);
+
+        if matcher.is_empty() {
+            return None;
+        }
+
+        match matcher.matched(path, is_dir) {
             Match::None => None,
             decided => Some(decided.is_ignore()),
         }
@@ -307,10 +332,16 @@ where
 
         let exclude = self.exclude_matcher.get_or_init(|| matcher(self.root, self.ignore_case, |builder| builder.add(self.exclude)));
 
-        match exclude.matched(path, is_dir) {
-            Match::None => self.global_matcher.get_or_init(|| self.global()).matched(path, is_dir).is_ignore(),
-            decided => decided.is_ignore(),
+        if !exclude.is_empty() {
+            match exclude.matched(path, is_dir) {
+                Match::None => {}
+                decided => return decided.is_ignore(),
+            }
         }
+
+        let global = self.global_matcher.get_or_init(|| self.global());
+
+        !global.is_empty() && global.matched(path, is_dir).is_ignore()
     }
 
     fn layer_matcher<'l>(&self, layer: &'l Layer) -> &'l Gitignore {

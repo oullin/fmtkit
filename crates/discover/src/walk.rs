@@ -42,9 +42,23 @@ pub(crate) fn walk(
     keep: impl Fn(&str) -> bool + Sync,
     on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
 ) -> Result<Walked, DiscoverError> {
+    walk_with_threads(root, filter, rules, memory, sight, walkers(), keep, on_file)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn walk_with_threads(
+    root: &Path,
+    filter: &Arc<Filter>,
+    rules: &Rules,
+    memory: Option<&Memory>,
+    sight: Option<&Sight<'_>>,
+    threads: usize,
+    keep: impl Fn(&str) -> bool + Sync,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
+) -> Result<Walked, DiscoverError> {
     match rules {
         Rules::Plain => plain(root, filter, keep, on_file),
-        Rules::Git { ignore_case, exclude } => git::walk(root, filter, *ignore_case, exclude, memory, sight, walkers(), &keep, on_file),
+        Rules::Git { ignore_case, exclude } => git::walk(root, filter, *ignore_case, exclude, memory, sight, threads.max(1), &keep, on_file),
     }
 }
 

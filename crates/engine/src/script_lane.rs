@@ -1,8 +1,5 @@
 use std::any::Any;
-use std::fs::File;
-use std::io::{self, Read as _};
 use std::panic::{self, AssertUnwindSafe};
-use std::path::Path;
 
 use fmtkit_cache::Lookup;
 use fmtkit_config::Config;
@@ -10,6 +7,7 @@ use fmtkit_core::{FileOutcome, Lang, Mode, is_declaration, is_test_file};
 use fmtkit_discover::SourceFile;
 use fmtkit_lint::Linter;
 
+use crate::io_read::{IoGate, ReadFile, RootDir};
 use crate::{Run, write};
 
 /// What one script or host document became, before it is written.
@@ -22,8 +20,8 @@ struct Processed {
 /// Process one TypeScript, JavaScript, or host file. `None` leaves the file out
 /// of the report (a generated file). A panic inside a parser or formatter
 /// becomes this file's error, so one hostile input cannot abort the run.
-pub fn process(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
-    let outcome = panic::catch_unwind(AssertUnwindSafe(|| process_inner(run, file)))
+pub fn process(run: &Run<'_>, root: &RootDir, gate: &IoGate, file: &SourceFile, read_buf: &mut Vec<u8>) -> Option<FileOutcome> {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| process_inner(run, root, gate, file, read_buf)))
         .unwrap_or_else(|payload| Some(FileOutcome::failed(&file.rel, Some(file.lang), internal_error(payload.as_ref()))));
 
     run.progress.tick();
@@ -31,37 +29,18 @@ pub fn process(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
     outcome
 }
 
-fn read_uncached(path: &Path, size_hint: u64) -> io::Result<Vec<u8>> {
-    let hint = usize::try_from(size_hint).unwrap_or(0);
+/// Process an already-read uncached script or host file.
+pub fn process_bytes(run: &Run<'_>, file: &SourceFile, bytes: &[u8]) -> Option<FileOutcome> {
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| process_loaded(run, file, bytes, None)))
+        .unwrap_or_else(|payload| Some(FileOutcome::failed(&file.rel, Some(file.lang), internal_error(payload.as_ref()))));
 
-    if hint == 0 || hint > (16 << 20) {
-        return std::fs::read(path);
-    }
+    run.progress.tick();
 
-    let mut file = File::open(path)?;
-    let cap = hint + 1;
-    let mut buf = vec![0u8; cap];
-    let mut total = 0;
-
-    while total < cap {
-        let n = file.read(&mut buf[total..])?;
-
-        if n == 0 {
-            buf.truncate(total);
-
-            return Ok(buf);
-        }
-
-        total += n;
-    }
-
-    file.read_to_end(&mut buf)?;
-
-    Ok(buf)
+    outcome
 }
 
-fn process_inner(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
-    let (bytes, fresh) = if run.cache.is_enabled() {
+fn process_inner(run: &Run<'_>, root: &RootDir, gate: &IoGate, file: &SourceFile, read_buf: &mut Vec<u8>) -> Option<FileOutcome> {
+    if run.cache.is_enabled() {
         let mut fresh = match run.cache.read(run.mode, &file.rel, &file.abs) {
             Ok(Lookup::Hit(outcome)) => return Some(outcome),
             Ok(Lookup::Miss(fresh)) => fresh,
@@ -69,19 +48,22 @@ fn process_inner(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
         };
         let bytes = std::mem::take(&mut fresh.bytes);
 
-        (bytes, Some(fresh))
-    } else {
-        match read_uncached(&file.abs, file.size) {
-            Ok(bytes) => (bytes, None),
-            Err(e) => return Some(FileOutcome::failed(&file.rel, Some(file.lang), format!("read: {e}"))),
-        }
-    };
+        return process_loaded(run, file, &bytes, Some(fresh));
+    }
 
-    let Ok(source) = String::from_utf8(bytes) else {
+    match root.read_into(gate, &file.rel, &file.abs, file.size, false, read_buf) {
+        ReadFile::Ok => process_loaded(run, file, read_buf, None),
+        ReadFile::Skip => None,
+        ReadFile::Err(e) => Some(FileOutcome::failed(&file.rel, Some(file.lang), format!("read: {e}"))),
+    }
+}
+
+fn process_loaded(run: &Run<'_>, file: &SourceFile, bytes: &[u8], fresh: Option<fmtkit_cache::Fresh>) -> Option<FileOutcome> {
+    let Ok(source) = std::str::from_utf8(bytes) else {
         return Some(FileOutcome::failed(&file.rel, Some(file.lang), "not valid UTF-8"));
     };
 
-    if fmtkit_discover::is_generated(&source) {
+    if fmtkit_discover::is_generated(source) {
         return None;
     }
 
@@ -93,7 +75,7 @@ fn process_inner(run: &Run<'_>, file: &SourceFile) -> Option<FileOutcome> {
         },
         None => None,
     };
-    let processed = match transform(run.config, linter, run.mode, &file.rel, file.lang, &source, score) {
+    let processed = match transform(run.config, linter, run.mode, &file.rel, file.lang, source, score) {
         Ok(processed) => processed,
         Err(message) => return Some(FileOutcome::failed(&file.rel, Some(file.lang), message)),
     };
@@ -193,25 +175,4 @@ fn internal_error(payload: &(dyn Any + Send)) -> String {
     let message = payload.downcast_ref::<&str>().copied().or_else(|| payload.downcast_ref::<String>().map(String::as_str)).unwrap_or("unknown panic");
 
     format!("internal error, please report it: {message}")
-}
-
-#[cfg(test)]
-mod tests {
-    use tempfile::tempdir;
-
-    use super::read_uncached;
-
-    #[test]
-    fn read_uncached_handles_exact_small_and_zero_size_hints() {
-        let dir = tempdir().expect("tempdir");
-        let file = dir.path().join("sample.ts");
-        let content = b"export const answer = 42;\n";
-
-        std::fs::write(&file, content).expect("write");
-
-        assert_eq!(read_uncached(&file, 0).expect("zero hint"), content);
-        assert_eq!(read_uncached(&file, content.len() as u64).expect("exact hint"), content);
-        assert_eq!(read_uncached(&file, 4).expect("short hint"), content);
-        assert!(read_uncached(&dir.path().join("missing.ts"), 16).is_err());
-    }
 }

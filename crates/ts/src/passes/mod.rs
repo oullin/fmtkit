@@ -46,57 +46,63 @@ impl Pass {
     /// No-op edits are dropped, so an empty set means the pass is settled.
     /// The Drizzle and expanded-call passes leave declaration files alone.
     pub(crate) fn edits<'a>(self, text: &'a str, program: &'a Program<'a>, declaration: bool) -> EditSet {
-        let mut edits = match self {
-            Self::DrizzleQuery | Self::ExpandedCall if declaration => return EditSet::new(),
+        self.edits_with_overlap(text, program, declaration).0
+    }
+
+    /// Like [`Self::edits`], also reporting whether any nested/overlapping
+    /// candidate was deferred to a follow-up run.
+    pub(crate) fn edits_with_overlap<'a>(self, text: &'a str, program: &'a Program<'a>, declaration: bool) -> (EditSet, bool) {
+        let (mut edits, had_overlap) = match self {
+            Self::DrizzleQuery | Self::ExpandedCall if declaration => return (EditSet::new(), false),
             Self::BodyWrap => body_wrap::edits(text, program),
             Self::ClassReorder => {
                 if !text.contains("class") {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
                 class_reorder::edits(text, program)
             }
             Self::DeclarationReorder => {
                 if !text.contains("import") && !text.contains("const") {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
                 declaration_reorder::edits(text, program)
             }
-            Self::BlankLine => blank_line::edits(text, program),
+            Self::BlankLine => (blank_line::edits(text, program), false),
             Self::FluentChain => {
                 if !text.contains('.') || !text.contains('(') {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
-                fluent_chain::edits(text, program)
+                (fluent_chain::edits(text, program), false)
             }
             Self::DrizzleQuery => {
                 if !text.contains("drizzle-orm") {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
-                drizzle::edits(text, program)
+                (drizzle::edits(text, program), false)
             }
             Self::ExpandedCall => {
                 if !text.contains('(') {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
-                expanded_call::edits(text, program)
+                (expanded_call::edits(text, program), false)
             }
             Self::ObjectItems => {
                 if !text.contains('{') {
-                    return EditSet::new();
+                    return (EditSet::new(), false);
                 }
 
-                object_items::edits(text, program)
+                (object_items::edits(text, program), false)
             }
         };
 
         edits.normalize(text);
 
-        edits
+        (edits, had_overlap)
     }
 }
 

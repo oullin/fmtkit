@@ -4,6 +4,7 @@
 
 mod complexity;
 mod go_lane;
+mod io_read;
 mod progress;
 mod script_lane;
 mod type_aware_lane;
@@ -11,7 +12,7 @@ mod write;
 
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread;
 use std::time::SystemTime;
 
@@ -21,8 +22,10 @@ use fmtkit_cache::{Cache, Key};
 use fmtkit_config::Config;
 use fmtkit_core::{Diagnostic, FileOutcome, Lane, Lang, Mode, REPORT_SCHEMA, Report, RunResult, Severity, VetOutcome};
 use fmtkit_discover::{Discovery, Memory, Repository, Scope, SourceFile};
-use fmtkit_go::{GoError, Helper, VetMemo, VetTargets};
+use fmtkit_go::{GoError, Helper, Steps, VetMemo, VetTargets, locate_helper};
 use fmtkit_lint::{LintError, Linter, TypeAwareError};
+
+use io_read::{IoGate, ReadFile, RootDir};
 
 pub use progress::Progress;
 
@@ -180,6 +183,16 @@ impl Session {
         };
 
         let Stores { cache, memory, .. } = &*stores;
+        let can_stream = !options.cache
+            && config.lint.type_aware.is_none()
+            && options.scope.all
+            && options.scope.paths.is_empty()
+            && (options.mode == Mode::Check || !lints || self.linter.is_some() || (config.lint.rules.is_empty() && config.lint.exempt.is_empty()));
+
+        if can_stream {
+            return run_uncached_streaming(config, config_hash, options, cache, repository, &mut self.linter, progress, pool);
+        }
+
         let cache_warm = options.cache && cache.path().is_some_and(Path::exists);
         let can_defer_linter = cache_warm && config.lint.type_aware.is_none() && config.lint.rules.is_empty();
         let eager_linter = lints && self.linter.is_none() && !can_defer_linter && (!options.cache || options.scope.all || !options.scope.paths.is_empty());
@@ -331,6 +344,268 @@ fn prepare_linter<'a>(
     Ok(linter_slot)
 }
 
+enum ReadyItem {
+    Ok(SourceFile, Vec<u8>),
+    Err(SourceFile, std::io::Error),
+}
+
+/// Streaming fast path for uncached whole-repository runs (`--all --no-cache`):
+/// overlaps `.git/index` streaming, background untracked walk, eager linter
+/// build, helper version verification, 4-slot macOS-friendly `openat` reads,
+/// and 16-core native Go + TypeScript/host compute in one unified pipeline.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_uncached_streaming(
+    config: &Config,
+    config_hash: [u8; 32],
+    options: &Options,
+    cache: &Cache,
+    repository: &mut Repository,
+    session_linter: &mut Option<([u8; 32], Linter)>,
+    progress: &Progress,
+    pool: &rayon::ThreadPool,
+) -> Result<Report, EngineError> {
+    let lanes = selected_lanes(&options.scope);
+    let go_selected = lanes.contains(&Lane::Go);
+    let lints = lanes.contains(&Lane::Ts);
+    let need_scope = !config.complexity.allow.is_empty();
+    let check_mode = options.mode == Mode::Check;
+    let go_base = go_lane::base_steps(config, check_mode);
+
+    let linter_slot = if !lints {
+        None
+    } else if let Some((_, linter)) = session_linter.as_ref() {
+        Some(LinterSlot::Ready(linter))
+    } else {
+        Some(LinterSlot::Lazy { config: &config.lint, cell: Box::new(OnceLock::new()) })
+    };
+
+    let located_helper = go_selected.then(|| locate_helper(options.go_helper.as_deref()));
+    let helper_path: Option<&Path> = match &located_helper {
+        Some(Ok(path)) => Some(path.as_path()),
+        _ => options.go_helper.as_deref(),
+    };
+
+    let root_dir = RootDir::open(&options.root);
+    let state = Run { config, mode: options.mode, cache, linter: linter_slot.as_ref(), progress };
+    let had_go_file = AtomicBool::new(false);
+    let saw_lintable = AtomicBool::new(false);
+
+    let (work_tx, work_rx) = crossbeam_channel::unbounded::<(SourceFile, bool)>();
+    let (fb_tx, fb_rx) = crossbeam_channel::unbounded::<(SourceFile, Vec<u8>, Steps)>();
+
+    let no_gate = IoGate::new(1);
+
+    progress.start(0);
+
+    let (discovery, worker_out, fb_out, vet_out) = thread::scope(|s| {
+        // Pre-warm linter in parallel with `.git/index` loading so it is ready
+        // before the first script file arrives.
+        let linter_prewarm = match &linter_slot {
+            Some(slot @ LinterSlot::Lazy { .. }) => Some(s.spawn(move || {
+                let _ = slot.get();
+            })),
+            _ => None,
+        };
+
+        let fallback_thread = go_selected.then(|| {
+            let state_ref = &state;
+            let had_go_ref = &had_go_file;
+            let fb_rx_ref = &fb_rx;
+
+            s.spawn(move || go_lane::run_fallback_stream(state_ref, helper_path, fb_rx_ref, had_go_ref, None))
+        });
+
+        let discovery_thread = s.spawn(|| {
+            let on_file = |file: SourceFile, verify_regular: bool| {
+                progress.add_total(1);
+                let _ = work_tx.send((file, verify_regular));
+            };
+
+            let disc = fmtkit_discover::discover_stream(&options.root, &options.scope, &config.files, repository, &on_file);
+
+            drop(work_tx);
+
+            let vet = match &disc {
+                Ok(disc) if config.go.vet && go_selected => Some(vet_for(config, options, cache, disc, &[])),
+                _ => None,
+            };
+
+            (disc, vet)
+        });
+
+        let workers = pool.current_num_threads();
+        let reader_count = if cfg!(target_os = "macos") { workers.clamp(1, 3) } else { workers.clamp(1, 8) };
+        let queue_cap = (workers * 4).max(32);
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<ReadyItem>(queue_cap);
+        let (buf_tx, buf_rx) = crossbeam_channel::bounded::<Vec<u8>>(queue_cap + reader_count);
+
+        for _ in 0..queue_cap {
+            let _ = buf_tx.try_send(Vec::with_capacity(16 << 10));
+        }
+
+        let mut reader_handles = Vec::with_capacity(reader_count);
+
+        for _ in 0..reader_count {
+            let work_rx = work_rx.clone();
+            let ready_tx = ready_tx.clone();
+            let buf_rx = buf_rx.clone();
+            let buf_tx_r = buf_tx.clone();
+            let root_ref = &root_dir;
+            let gate_ref = &no_gate;
+
+            reader_handles.push(s.spawn(move || {
+                while let Ok((file, verify_regular)) = work_rx.recv() {
+                    let mut buf = buf_rx.try_recv().unwrap_or_else(|_| Vec::with_capacity(16 << 10));
+
+                    match root_ref.read_into(gate_ref, &file.rel, &file.abs, file.size, verify_regular, &mut buf) {
+                        ReadFile::Ok => {
+                            let _ = ready_tx.send(ReadyItem::Ok(file, buf));
+                        }
+                        ReadFile::Skip => {
+                            let _ = buf_tx_r.try_send(buf);
+                        }
+                        ReadFile::Err(e) => {
+                            let _ = buf_tx_r.try_send(buf);
+                            let _ = ready_tx.send(ReadyItem::Err(file, e));
+                        }
+                    }
+                }
+            }));
+        }
+
+        drop(ready_tx);
+
+        let worker_out: Vec<(Vec<FileOutcome>, Vec<SourceFile>)> = pool.install(|| {
+            (0..workers)
+                .into_par_iter()
+                .map(|_| {
+                    let fb_tx = fb_tx.clone();
+                    let buf_tx = buf_tx.clone();
+                    let mut local_outcomes = Vec::new();
+                    let mut local_scope = Vec::new();
+
+                    while let Ok(item) = ready_rx.recv() {
+                        let (file, read_buf) = match item {
+                            ReadyItem::Ok(file, buf) => (file, buf),
+                            ReadyItem::Err(file, e) => {
+                                progress.tick();
+
+                                if need_scope {
+                                    local_scope.push(file.clone());
+                                }
+
+                                local_outcomes.push(FileOutcome::failed(&file.rel, Some(file.lang), format!("read: {e}")));
+
+                                continue;
+                            }
+                        };
+
+                        if need_scope {
+                            local_scope.push(file.clone());
+                        }
+
+                        if file.lang == Lang::Go {
+                            match go_lane::process_native_bytes(&state, go_base, &file, &read_buf) {
+                                go_lane::NativeDispatch::Generated => {
+                                    progress.tick();
+                                }
+                                go_lane::NativeDispatch::Done(outcome) => {
+                                    had_go_file.store(true, Ordering::Relaxed);
+                                    progress.tick();
+                                    local_outcomes.push(outcome);
+                                }
+                                go_lane::NativeDispatch::Fallback(file_steps) => {
+                                    had_go_file.store(true, Ordering::Relaxed);
+                                    let _ = fb_tx.send((file, read_buf, file_steps));
+                                    continue;
+                                }
+                            }
+                        } else {
+                            if file.lang.is_lintable() {
+                                saw_lintable.store(true, Ordering::Relaxed);
+                            }
+
+                            if let Some(outcome) = script_lane::process_bytes(&state, &file, &read_buf) {
+                                local_outcomes.push(outcome);
+                            }
+                        }
+
+                        if read_buf.capacity() <= (4 << 20) {
+                            let _ = buf_tx.try_send(read_buf);
+                        }
+                    }
+
+                    (local_outcomes, local_scope)
+                })
+                .collect()
+        });
+
+        for handle in reader_handles {
+            join(handle);
+        }
+
+        drop(fb_tx);
+
+        if let Some(prewarm) = linter_prewarm {
+            let _ = prewarm.join();
+        }
+
+        let (disc, vet) = join(discovery_thread);
+        let fb = fallback_thread.map(join);
+
+        (disc, worker_out, fb, vet)
+    });
+
+    let discovery = discovery?;
+
+    if let Some(LinterSlot::Lazy { cell, .. }) = linter_slot {
+        match cell.into_inner() {
+            Some(Ok(linter)) => {
+                *session_linter = Some((config_hash, linter));
+            }
+            Some(Err(err)) if saw_lintable.load(Ordering::Relaxed) => return Err(err.into()),
+            _ => {}
+        }
+    }
+
+    if had_go_file.load(Ordering::Relaxed)
+        && let Some(Err(err)) = located_helper
+    {
+        return Err(err.into());
+    }
+
+    let fb_outcomes = match fb_out {
+        Some(Ok(out)) => out,
+        Some(Err(err)) if had_go_file.load(Ordering::Relaxed) => return Err(err.into()),
+        _ => Vec::new(),
+    };
+
+    let mut files = Vec::new();
+    let mut scope_files = Vec::new();
+
+    for (mut outcomes, mut scoped) in worker_out {
+        files.append(&mut outcomes);
+        scope_files.append(&mut scoped);
+    }
+
+    files.extend(fb_outcomes);
+
+    if lints {
+        files.extend(stale_exemptions(&options.root, &config.lint));
+    }
+
+    files.sort_unstable_by(|a, b| a.file.cmp(&b.file));
+
+    let vet = vet_out.unwrap_or_else(|| vet_for(config, options, cache, &discovery, &[]));
+    let complexity = complexity::evaluate(&options.root, &config.complexity, &lanes, &scope_files, &files);
+
+    progress.finish();
+
+    let result = if discovery.missing.is_empty() { verdict(options.mode, &files, complexity.is_empty(), &vet) } else { RunResult::Fail };
+
+    Ok(Report { schema: REPORT_SCHEMA, mode: options.mode, result, files, complexity, vet, missing: discovery.missing })
+}
+
 /// Overlap loading the outcome cache, directory memory, and linter with discovery.
 fn discover_and_load(
     config: &Config,
@@ -413,9 +688,12 @@ fn run_lanes(
     let beside = options.mode == Mode::Check;
     let type_aware = |(linter, tsrs): &(&Linter, PathBuf)| type_aware_lane::run(&options.root, linter, tsrs, &to_check);
 
+    let root_dir = RootDir::open(&options.root);
+    let io_gate = IoGate::new(pool.current_num_threads());
+
     let (scripts, go, vet, types) = thread::scope(|s| {
         let vet = s.spawn(|| vet_for(config, options, cache, discovery, go_files));
-        let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, options.go_helper.as_deref(), None, go_files, pool)));
+        let go = (!go_files.is_empty()).then(|| s.spawn(|| go_lane::process(&state, &root_dir, &io_gate, options.go_helper.as_deref(), None, go_files, pool)));
         let types = tsrs.as_ref().filter(|_| beside).map(|tsrs| s.spawn(|| type_aware(tsrs)));
         let scripts: Vec<FileOutcome> = if script_files.is_empty() {
             Vec::new()
@@ -428,6 +706,7 @@ fn run_lanes(
                     .into_par_iter()
                     .flat_map_iter(|_| {
                         let mut local = Vec::new();
+                        let mut read_buf = Vec::with_capacity(16 << 10);
 
                         loop {
                             let idx = next.fetch_add(1, Ordering::Relaxed);
@@ -436,8 +715,12 @@ fn run_lanes(
                                 break;
                             }
 
-                            if let Some(outcome) = script_lane::process(&state, &script_files[idx]) {
+                            if let Some(outcome) = script_lane::process(&state, &root_dir, &io_gate, &script_files[idx], &mut read_buf) {
                                 local.push(outcome);
+                            }
+
+                            if read_buf.capacity() > (4 << 20) {
+                                read_buf = Vec::with_capacity(16 << 10);
                             }
                         }
 
@@ -583,5 +866,91 @@ mod tests {
         assert_eq!(verdict(Mode::Check, &[lint(Severity::Warning)], true, &vet), RunResult::Pass);
         assert_eq!(verdict(Mode::Check, &[lint(Severity::Error)], true, &vet), RunResult::Fail);
         assert_eq!(verdict(Mode::Format, &[lint(Severity::Error)], true, &vet), RunResult::Fail);
+    }
+
+    #[test]
+    fn uncached_streaming_and_explicit_paths_cover_native_fallback_and_scripts() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+
+        let status = std::process::Command::new("git").args(["init", "-q"]).current_dir(root).status().expect("git init");
+        assert!(status.success());
+
+        std::fs::write(root.join("clean.go"), "package demo\n\nfunc ok() int {\n\treturn 1\n}\n").unwrap();
+        std::fs::write(root.join("dirty.go"), "package demo\n\nfunc bad() {x:=1}\n").unwrap();
+        std::fs::write(root.join("gen.go"), "// Code generated by tool. DO NOT EDIT.\n\npackage demo\n\nvar x=1\n").unwrap();
+        std::fs::write(root.join("gone.go"), "package demo\n").unwrap();
+        std::fs::write(root.join("app.ts"), "export const answer = 42;\n").unwrap();
+
+        for args in [
+            &["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "add", "-A"][..],
+            &["-c", "user.name=t", "-c", "user.email=t@e", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init"][..],
+        ] {
+            assert!(std::process::Command::new("git").args(args).current_dir(root).status().unwrap().success());
+        }
+
+        // Delete a tracked file in the worktree to exercise ReadFile::Skip.
+        std::fs::remove_file(root.join("gone.go")).unwrap();
+
+        let mut config = Config::default();
+
+        config.go.vet = false;
+        config.complexity.allow.push(fmtkit_config::AllowEntry { key: "clean.go#ok".into(), reason: "test".into() });
+
+        let go_helper = std::env::var_os("FMTKIT_GO_HELPER").map(PathBuf::from);
+        let mut session = Session::default();
+        let progress = Progress::default();
+
+        // 1. Streaming `--all --no-cache` path (native Go + fallback Go + generated Go + skipped Go + TS).
+        let stream_opts = Options {
+            root: root.to_path_buf(),
+            mode: Mode::Check,
+            scope: Scope { all: true, ..Scope::default() },
+            jobs: 4,
+            cache: false,
+            go_helper: go_helper.clone(),
+        };
+        let report = session.run(&config, &stream_opts, &progress).expect("streaming run");
+        let names: Vec<&str> = report.files.iter().map(|f| f.file.as_str()).collect();
+
+        assert_eq!(names, vec!["app.ts", "clean.go", "dirty.go"]);
+        assert!(report.files.iter().any(|f| f.file == "dirty.go" && f.changed));
+
+        // 2. Streaming with 0 Go fallbacks (clean Go only) exercises verify_helper path.
+        let clean_only_dir = tempfile::tempdir().expect("tempdir2");
+
+        std::fs::write(clean_only_dir.path().join("ok.go"), "package demo\n\nfunc ok() int {\n\treturn 1\n}\n").unwrap();
+
+        let clean_opts = Options {
+            root: clean_only_dir.path().to_path_buf(),
+            mode: Mode::Check,
+            scope: Scope { all: true, ..Scope::default() },
+            jobs: 2,
+            cache: false,
+            go_helper: go_helper.clone(),
+        };
+        let clean_report = session.run(&config, &clean_opts, &progress).expect("clean streaming run");
+
+        assert_eq!(clean_report.files.len(), 1);
+        assert!(!clean_report.files[0].changed);
+
+        // 3. Explicit paths `--no-cache` exercises non-streaming `process_uncached` + `run_fallback_worker` + `script_lane::process`.
+        let path_opts = Options {
+            root: root.to_path_buf(),
+            mode: Mode::Check,
+            scope: Scope {
+                all: false,
+                paths: vec![PathBuf::from("clean.go"), PathBuf::from("dirty.go"), PathBuf::from("app.ts")],
+                cwd: Some(root.to_path_buf()),
+                ..Scope::default()
+            },
+            jobs: 4,
+            cache: false,
+            go_helper,
+        };
+        let path_report = session.run(&config, &path_opts, &progress).expect("explicit path run");
+        let path_names: Vec<&str> = path_report.files.iter().map(|f| f.file.as_str()).collect();
+
+        assert_eq!(path_names, vec!["app.ts", "clean.go", "dirty.go"]);
     }
 }

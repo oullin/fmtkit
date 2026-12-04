@@ -45,7 +45,7 @@ pub const BUDGET: usize = 200_000;
 pub const SETTLE: Duration = Duration::from_secs(2);
 
 /// Leads every store file; bump it when the layout changes.
-const MAGIC: &[u8; 8] = b"fmtkit\x02\x04";
+const MAGIC: &[u8; 8] = b"fmtkit\x02\x05";
 
 const SHARDS: usize = 16;
 
@@ -87,6 +87,8 @@ pub enum Lookup {
 
 struct Store {
     path: PathBuf,
+    #[cfg(unix)]
+    root_fd: Option<std::os::fd::OwnedFd>,
     /// Pre-hashed `(version, config_hash, mode)` prefixes for [`Cache::key`].
     key_prefix: [blake3::Hasher; 2],
     /// Pre-hashed `(config_hash, mode)` prefixes for [`Store::path_key`].
@@ -182,8 +184,17 @@ impl Cache {
             hasher
         };
 
+        #[cfg(unix)]
+        let root_fd = {
+            use rustix::fs::{Mode as FsMode, OFlags, open};
+
+            open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, FsMode::empty()).ok()
+        };
+
         let store = Store {
             path,
+            #[cfg(unix)]
+            root_fd,
             key_prefix: [make_key(Mode::Format), make_key(Mode::Check)],
             path_prefix: [make_path(Mode::Format), make_path(Mode::Check)],
             settled: AtomicI64::new(settled_before(SystemTime::now())),
@@ -244,7 +255,7 @@ impl Cache {
     /// stamp does not answer the lookup; a content hit then remembers the
     /// stamp for the next run. Thread-safe.
     pub fn read(&self, mode: Mode, rel: &str, path: &Path) -> io::Result<Lookup> {
-        let stamp = self.store.as_ref().and_then(|store| Some((store.path_key(mode, rel), Stamp::of(path)?)));
+        let stamp = self.store.as_ref().and_then(|store| Some((store.path_key(mode, rel), store.stamp_of(rel, path)?)));
 
         if let Some((path_key, stamp)) = &stamp
             && let Some(outcome) = self.get_stamped(path_key, stamp)
@@ -493,6 +504,18 @@ impl Store {
 
         Key(*hasher.finalize().as_bytes())
     }
+
+    fn stamp_of(&self, rel: &str, path: &Path) -> Option<Stamp> {
+        #[cfg(unix)]
+        if let Some(dir_fd) = &self.root_fd
+            && !rel.is_empty()
+            && !Path::new(rel).is_absolute()
+        {
+            return Stamp::of_at(dir_fd, rel);
+        }
+
+        Stamp::of(path)
+    }
 }
 
 impl Tables {
@@ -627,6 +650,31 @@ impl<V> Shards<V> {
 }
 
 impl Stamp {
+    /// The stamp of the regular file at `rel` under `dir_fd` using `fstatat`
+    /// so warm lookups skip resolving the repository root prefix on every file.
+    #[cfg(unix)]
+    #[allow(clippy::useless_conversion)]
+    fn of_at(dir_fd: &std::os::fd::OwnedFd, rel: &str) -> Option<Self> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        let stat = statat(dir_fd, rel, AtFlags::empty()).ok()?;
+
+        (FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile).then(|| {
+            let mod_secs = i64::try_from(stat.st_mtime).unwrap_or(0);
+            let mod_nanos = i64::try_from(stat.st_mtime_nsec).unwrap_or(0);
+            let chg_secs = i64::try_from(stat.st_ctime).unwrap_or(0);
+            let chg_nanos = i64::try_from(stat.st_ctime_nsec).unwrap_or(0);
+
+            Self {
+                dev: u64::try_from(stat.st_dev).unwrap_or(0),
+                ino: u64::try_from(stat.st_ino).unwrap_or(0),
+                size: u64::try_from(stat.st_size).unwrap_or(0),
+                mtime: mod_secs.saturating_mul(1_000_000_000).saturating_add(mod_nanos),
+                ctime: chg_secs.saturating_mul(1_000_000_000).saturating_add(chg_nanos),
+            }
+        })
+    }
+
     /// The stamp of the regular file at `path`, or `None` when it cannot be
     /// read or the platform has no inode numbers.
     #[cfg(unix)]
@@ -959,5 +1007,50 @@ mod tests {
         assert_eq!(Cache::disabled().get_vet(&key(0)), None);
 
         Cache::disabled().put_vet(key(0), &[diag(0)]);
+    }
+
+    #[test]
+    fn compact_wire_preserves_custom_finding_files_and_score_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let cache = Cache::open_in(dir.path(), root.path(), [7; 32]);
+        let key = cache.key(Mode::Check, "a.go", b"package a\n");
+        let outcome = FileOutcome {
+            file: "a.go".into(),
+            lang: Some(fmtkit_core::Lang::Go),
+            applied: vec!["spacing".into()],
+            changed: true,
+            violations: vec![
+                Diagnostic { rule: "spacing".into(), file: "a.go".into(), line: 1, column: 0, message: "m1".into(), severity: fmtkit_core::Severity::Error },
+                Diagnostic {
+                    rule: "spacing".into(),
+                    file: "other.go".into(),
+                    line: 2,
+                    column: 1,
+                    message: "m2".into(),
+                    severity: fmtkit_core::Severity::Warning,
+                },
+            ],
+            lint: vec![Diagnostic {
+                rule: "go/line-length".into(),
+                file: "a.go".into(),
+                line: 3,
+                column: 1,
+                message: "long".into(),
+                severity: fmtkit_core::Severity::Error,
+            }],
+            complexity: vec![
+                fmtkit_core::ComplexityScore { key: "a.go#f".into(), name: "f".into(), line: 1, cyclomatic: 1, cognitive: 0 },
+                fmtkit_core::ComplexityScore { key: "custom#g".into(), name: "g".into(), line: 5, cyclomatic: 2, cognitive: 1 },
+            ],
+            error: None,
+        };
+
+        cache.put_fresh(&Fresh { bytes: b"package a\n".to_vec(), key, mode: Mode::Check, stamp: None }, &outcome);
+        cache.flush().unwrap();
+
+        let reloaded = Cache::open_in(dir.path(), root.path(), [7; 32]).get(&key).expect("reloaded");
+
+        assert_eq!(reloaded, outcome);
     }
 }

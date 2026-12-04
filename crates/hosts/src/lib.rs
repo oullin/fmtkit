@@ -148,10 +148,22 @@ fn format_with_mode(
     Err(HostError::Invariant { step: "idempotency", message: format!("the document still changes after {EXTRA_ROUNDS} extra rounds") })
 }
 
-/// In check mode, once Round 1 has already changed a plain Markdown document
-/// with no script or style fences, Round 2 cannot add any new step to `applied`.
+/// In check mode, once Round 1 has already changed a document whose remaining
+/// blocks cannot produce any new step or oscillate across rounds, skip Round 2.
 fn check_steps_complete(lang: Lang, output: &str, applied: &[&'static str]) -> bool {
-    lang == Lang::Markdown && applied.contains(&"markdown") && !markdown::has_supported_fence(output)
+    match lang {
+        Lang::Markdown => {
+            if !applied.contains(&"markdown") {
+                return false;
+            }
+
+            let (has_script, has_style) = markdown::supported_fence_kinds(output);
+
+            (!has_script || applied.contains(&"embedded")) && (!has_style || applied.contains(&"css"))
+        }
+        Lang::Html | Lang::Vue => applied.contains(&"markup") && !output.contains("<script") && !output.contains("<style") && !output.contains("style="),
+        _ => false,
+    }
 }
 
 /// One formatting round over the whole document.

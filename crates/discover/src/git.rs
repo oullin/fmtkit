@@ -198,6 +198,79 @@ pub(crate) fn all(
     Ok(walked)
 }
 
+/// Stream every tracked file straight from the git index (largest-first, with
+/// exact size hints) before walking the worktree for untracked files and
+/// `go.mod` directories.
+///
+/// `on_file` receives `(file, verify_regular)`: tracked files emitted directly
+/// from the index have `verify_regular = true` so callers verify they still
+/// exist as regular non-symlink files when opening them; untracked files
+/// confirmed by the directory walk have `verify_regular = false`.
+pub(crate) fn all_stream(
+    repository: &mut Repository,
+    root: &Path,
+    filter: &Arc<Filter>,
+    on_file: &(dyn Fn(SourceFile, bool) + Sync),
+) -> Result<Vec<String>, DiscoverError> {
+    let repo = repository.open(root)?;
+    let ic = ignore_case(&repo);
+    let walk_rules = rules(&repo, ic);
+    let index = repo.index_or_empty().map_err(git)?;
+    let tracked = Tracked::new(&index, ic, Some(filter.as_ref()));
+
+    let mut indexed_files: Vec<SourceFile> = Vec::with_capacity(tracked.entries.len());
+    let mut prev_rel: Option<&str> = None;
+
+    for &(rel, size, _) in &tracked.entries {
+        // Deduplicate multi-stage merge conflict entries (index entries are sorted by path).
+        if prev_rel == Some(rel) {
+            continue;
+        }
+
+        prev_rel = Some(rel);
+
+        if let Some(mut file) = filter.source_file(rel) {
+            file.size = u64::from(size);
+            indexed_files.push(file);
+        }
+    }
+
+    // Emit largest tracked files first so stragglers begin immediately while
+    // the directory walk checks for untracked files and `go.mod` directories.
+    indexed_files.sort_unstable_by_key(|file| std::cmp::Reverse(file.size));
+
+    // Keep walker fast so untracked/go.mod discovery finishes well ahead of
+    // compute while avoiding excess APFS thread contention.
+    let walk_threads = if cfg!(target_os = "macos") { 3 } else { 6 };
+
+    let walked = thread::scope(|scope| {
+        let walk_handle = scope.spawn(|| {
+            let on_untracked = |file: &SourceFile| {
+                on_file(file.clone(), false);
+            };
+
+            walk::walk_with_threads(
+                root,
+                filter,
+                &walk_rules,
+                None,
+                None,
+                walk_threads,
+                |rel| rel == "go.mod" || rel.ends_with("/go.mod") || !tracked.contains(rel),
+                Some(&on_untracked),
+            )
+        });
+
+        for file in indexed_files {
+            on_file(file, true);
+        }
+
+        join(walk_handle)
+    })?;
+
+    Ok(walked.modules)
+}
+
 /// The index's regular files, each flagged once a walk passes it.
 struct Tracked<'i> {
     entries: Vec<(&'i str, u32, AtomicBool)>,
@@ -927,5 +1000,37 @@ mod tests {
         assert_eq!(watch.baseline.as_ref().unwrap().recheck, Vec::<usize>::new());
         assert_eq!(clean, ["", "src", "src/deep"]);
         assert_eq!(repository.failure, None);
+    }
+
+    #[test]
+    fn discover_stream_emits_tracked_files_and_untracked_files_and_modules() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+
+        git(root, &["init", "-q"]);
+        fs::write(root.join("go.mod"), "module example.com/demo\n\ngo 1.24\n").unwrap();
+        fs::write(root.join("main.go"), "package main\n").unwrap();
+        fs::write(root.join("a.ts"), "export const a = 1;\n").unwrap();
+        fs::write(root.join(".gitignore"), "ignored.ts\n").unwrap();
+        git(root, &["add", "-A"]);
+        git(root, &["commit", "-q", "-m", "init"]);
+
+        fs::write(root.join("untracked.ts"), "export const b = 2;\n").unwrap();
+        fs::write(root.join("ignored.ts"), "export const c = 3;\n").unwrap();
+
+        let mut repository = Repository::default();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let disc =
+            crate::discover_stream(root, &Scope { all: true, ..Scope::default() }, &fmtkit_config::Files::default(), &mut repository, &|file, from_index| {
+                seen.lock().unwrap().push((file.rel, from_index));
+            })
+            .unwrap();
+
+        let mut seen = seen.into_inner().unwrap();
+
+        seen.sort();
+        assert_eq!(seen, vec![("a.ts".to_owned(), true), ("main.go".to_owned(), true), ("untracked.ts".to_owned(), false)]);
+        assert_eq!(disc.modules, vec![String::new()]);
+        assert!(disc.git);
     }
 }

@@ -781,5 +781,24 @@ func WalkRecursive(n int) int {
         for src in cases {
             assert!(matches!(try_process("bad.go", src.as_bytes(), full_steps(true)), NativeOutcome::Fallback), "expected fallback for: {src:?}");
         }
+
+        // Clean canonical `//go:build` directives separated by a blank line stay native.
+        for clean in [
+            "// Copyright 2026\n\n//go:build linux && !cgo\n\npackage p\n\nvar x = 1\n",
+            "//go:build linux || darwin\n\npackage p\n\nvar x = 1\n",
+            "//go:build unix\n\npackage p\n\nvar x = 1\n",
+        ] {
+            assert!(matches!(try_process("ok.go", clean.as_bytes(), full_steps(true)), NativeOutcome::Done(_)), "expected native for: {clean:?}");
+        }
+
+        // Non-canonical `//go:build` directives fall back safely.
+        for bad in [
+            "//go:build  linux\n\npackage p\n",
+            "//go:build a && b || c\n\npackage p\n",
+            "//go:build linux\n//go:build darwin\n\npackage p\n",
+            "/* license */\n//go:build linux\n\npackage p\n",
+        ] {
+            assert!(matches!(try_process("bad.go", bad.as_bytes(), full_steps(true)), NativeOutcome::Fallback), "expected fallback for: {bad:?}");
+        }
     }
 }

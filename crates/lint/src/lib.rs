@@ -261,11 +261,11 @@ impl Linter {
                     break;
                 }
 
+                let can_narrow = self.natives.unused_directives.is_none() || can_narrow_after_fixes(&text, &pass.fixes);
                 let Some(next) = apply_fixes(&text, pass.fixes) else { break };
 
                 allocator.reset();
 
-                let can_narrow = self.natives.unused_directives.is_none() || !next.contains("-disable");
                 let narrow = can_narrow && (report_original || round >= 1);
                 let relinted = if narrow {
                     need_final_check = !report_original;
@@ -521,6 +521,56 @@ fn apply_fixes(text: &str, mut fixes: Vec<oxc_bridge::FixUnit>) -> Option<String
     (out != text).then_some(out)
 }
 
+/// Whether follow-up fix rounds can use the narrowed `fix_only_linter` safely
+/// without missing newly unused disable directives.
+///
+/// Returns `true` when `text` has no `eslint-disable`/`oxlint-disable` comments,
+/// or when every disable directive is line-scoped (`-line` / `-next-line`) and
+/// no applied fix overlaps any directive line or the line immediately after a
+/// `-next-line` directive.
+fn can_narrow_after_fixes(text: &str, fixes: &[oxc_bridge::FixUnit]) -> bool {
+    if !text.contains("-disable") {
+        return true;
+    }
+
+    let bytes = text.as_bytes();
+    let mut pos = 0;
+
+    while let Some(rel) = text[pos..].find("-disable") {
+        let idx = pos + rel;
+
+        pos = idx + "-disable".len();
+
+        let is_directive = text[..idx].ends_with("eslint") || text[..idx].ends_with("oxlint");
+
+        if !is_directive {
+            continue;
+        }
+
+        let after = &text[pos..];
+        let is_next_line = after.starts_with("-next-line");
+        let is_same_line = !is_next_line && after.starts_with("-line");
+
+        if !is_next_line && !is_same_line {
+            // Block-scoped disable directive: conservatively run full linter.
+            return false;
+        }
+
+        let line_start = text[..idx].rfind('\n').map_or(0, |p| p + 1);
+        let line_end = text[pos..].find('\n').map_or(bytes.len(), |p| pos + p + 1);
+        let cover_end = if is_next_line && line_end < bytes.len() { text[line_end..].find('\n').map_or(bytes.len(), |p| line_end + p + 1) } else { line_end };
+
+        let start_u32 = u32::try_from(line_start).unwrap_or(u32::MAX);
+        let end_u32 = u32::try_from(cover_end).unwrap_or(u32::MAX);
+
+        if fixes.iter().any(|u| u.start < end_u32 && start_u32 < u.end) {
+            return false;
+        }
+    }
+
+    true
+}
+
 fn sorted(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics.sort_by(|a, b| (a.line, a.column, &a.rule, &a.message).cmp(&(b.line, b.column, &b.rule, &b.message)));
     diagnostics.dedup();
@@ -590,5 +640,27 @@ mod tests {
         let bad_inner = FixUnit { start: 1, end: 4, edits: vec![Edit::new(1, 3, "x"), Edit::new(2, 4, "y")], pieces: Vec::new() };
 
         assert_eq!(apply_fixes("hello", vec![bad_outer, bad_inner]), None);
+    }
+
+    #[test]
+    fn can_narrow_after_fixes_respects_disable_directives() {
+        use super::can_narrow_after_fixes;
+
+        let unit = |start, end| FixUnit { start, end, edits: Vec::new(), pieces: Vec::new() };
+
+        assert!(can_narrow_after_fixes("const x = 1;\n", &[unit(0, 5)]));
+        assert!(can_narrow_after_fixes("const cls = 'is-disabled';\n", &[unit(0, 5)]));
+
+        let next_line = "// eslint-disable-next-line no-console\nconsole.log(1);\nvar x = 2;\n";
+        let var_pos = u32::try_from(next_line.find("var").unwrap()).unwrap();
+
+        assert!(can_narrow_after_fixes(next_line, &[unit(var_pos, var_pos + 3)]));
+        assert!(!can_narrow_after_fixes(next_line, &[unit(40, 47)]));
+
+        let same_line = "console.log(1); // oxlint-disable-line no-console\nvar x = 2;\n";
+
+        assert!(can_narrow_after_fixes(same_line, &[unit(50, 53)]));
+        assert!(!can_narrow_after_fixes(same_line, &[unit(0, 7)]));
+        assert!(!can_narrow_after_fixes("/* eslint-disable */\nvar x = 1;\n", &[unit(21, 24)]));
     }
 }

@@ -11,16 +11,15 @@ use crate::syntax::contains_comment_opener;
 
 /// One whole-body rewrite per out-of-order class. A class nested inside a
 /// rewritten one is left for the next run, so the set never overlaps.
-pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
+pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> (EditSet, bool) {
     let mut collector = Bodies { text, edits: EditSet::new() };
 
     collector.visit_program(program);
 
     let mut edits = collector.edits;
+    let had_overlap = edits.retain_non_overlapping();
 
-    edits.retain_non_overlapping();
-
-    edits
+    (edits, had_overlap)
 }
 
 struct Bodies<'t> {

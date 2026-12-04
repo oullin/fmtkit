@@ -12,7 +12,7 @@ use crate::syntax::{contains_comment_opener, line_indent, line_start};
 
 /// One rewrite per eligible run. A run nested inside another run's rewrite is
 /// left for the next run of the pass, so the set never overlaps.
-pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
+pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> (EditSet, bool) {
     let mut edits = EditSet::new();
 
     for_each_list(program, |items| {
@@ -25,9 +25,9 @@ pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
         }
     });
 
-    edits.retain_non_overlapping();
+    let had_overlap = edits.retain_non_overlapping();
 
-    edits
+    (edits, had_overlap)
 }
 
 /// Maximal runs of two or more consecutive items matching `matches`.

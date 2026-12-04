@@ -44,9 +44,9 @@ pub(crate) fn is_gofmt_clean(src: &str, arena: &Arena, file: &File, raw_buf: &mu
         return false;
     }
 
-    // Bail on files with `// +build` or `//go:build` (go/printer can rewrite or
-    // insert blank lines around build constraints).
-    if src.contains("// +build") || src.contains("//+build") || src.contains("//go:build") {
+    // Bail on `// +build` or non-canonical `//go:build` directives (go/printer
+    // can rewrite, sync, or insert blank lines around build constraints).
+    if has_non_canonical_build_directive(src) {
         return false;
     }
 
@@ -64,6 +64,76 @@ pub(crate) fn is_gofmt_clean(src: &str, arena: &Arena, file: &File, raw_buf: &mu
     }
 
     out_buf.as_slice() == bytes
+}
+
+/// Returns `true` if `src` contains a `// +build` directive or a `//go:build`
+/// directive that `go/format` might rewrite or separate with a blank line.
+fn has_non_canonical_build_directive(src: &str) -> bool {
+    if src.contains("// +build") || src.contains("//+build") {
+        return true;
+    }
+
+    if !src.contains("//go:build") {
+        return false;
+    }
+
+    let mut lines = src.lines().peekable();
+    let mut saw_build = false;
+    let mut prev_blank_or_start = true;
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim_start();
+
+        if trimmed.starts_with("package ") || trimmed == "package" {
+            break;
+        }
+
+        if line.contains("//go:build") {
+            let Some(expr) = line.strip_prefix("//go:build ") else {
+                return true;
+            };
+
+            // Must be the sole build directive, cleanly preceded by SOF/blank line,
+            // followed by a blank line, and have a canonical single-operator expr.
+            if saw_build || !prev_blank_or_start || lines.peek() != Some(&"") || !is_canonical_build_expr(expr) {
+                return true;
+            }
+
+            saw_build = true;
+        } else if trimmed.starts_with("/*") {
+            return true;
+        }
+
+        prev_blank_or_start = line.is_empty();
+    }
+
+    false
+}
+
+fn is_canonical_build_expr(expr: &str) -> bool {
+    if expr.is_empty() || expr.starts_with(' ') || expr.ends_with(' ') {
+        return false;
+    }
+
+    let is_tag = |atom: &str| {
+        let tag = atom.strip_prefix('!').unwrap_or(atom);
+
+        !tag.is_empty() && tag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'.')
+    };
+
+    if expr.contains("&&") && expr.contains("||") {
+        return false;
+    }
+
+    let sep = if expr.contains(" && ") {
+        " && "
+    } else if expr.contains(" || ") {
+        " || "
+    } else {
+        return is_tag(expr);
+    };
+
+    expr.split(sep).all(is_tag)
 }
 
 /// Vertical tab marker inside `raw` for elastic `tabwriter` columns (matches `go/printer`'s `vtab`).

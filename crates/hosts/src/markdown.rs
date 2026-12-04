@@ -103,8 +103,17 @@ struct Splice {
 /// negatives, allowing [`format_fences`] to skip re-parsing documents with no
 /// script or style fences.
 pub(crate) fn has_supported_fence(text: &str) -> bool {
+    let (script, style) = supported_fence_kinds(text);
+
+    script || style
+}
+
+/// Returns `(has_script_fence, has_style_fence)` conservatively for `text`.
+pub(crate) fn supported_fence_kinds(text: &str) -> (bool, bool) {
     let bytes = text.as_bytes();
     let mut i = 0;
+    let mut has_script = false;
+    let mut has_style = false;
 
     while i + 2 < bytes.len() {
         let ch = bytes[i];
@@ -126,8 +135,16 @@ pub(crate) fn has_supported_fence(text: &str) -> bool {
                 i += 1;
             }
 
-            if i > start && Embedded::from_tag(&text[start..i]).is_some() {
-                return true;
+            if i > start {
+                match Embedded::from_tag(&text[start..i]) {
+                    Some(Embedded::Script(_)) => has_script = true,
+                    Some(Embedded::Style(_)) => has_style = true,
+                    None => {}
+                }
+
+                if has_script && has_style {
+                    return (true, true);
+                }
             }
 
             continue;
@@ -136,7 +153,7 @@ pub(crate) fn has_supported_fence(text: &str) -> bool {
         i += 1;
     }
 
-    false
+    (has_script, has_style)
 }
 
 /// Format every script and style fence of a printed document. `None` when no

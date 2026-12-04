@@ -88,11 +88,14 @@ impl EditSet {
     }
 
     /// Keep a greedy maximal set of non-overlapping edits: earlier starts win,
-    /// and at the same start the longer edit wins.
-    pub fn retain_non_overlapping(&mut self) {
+    /// and at the same start the longer edit wins. Returns `true` if any
+    /// overlapping edit was dropped.
+    pub fn retain_non_overlapping(&mut self) -> bool {
+        let before = self.edits.len();
+
         self.edits.sort_by(|a, b| a.start.cmp(&b.start).then(b.end.cmp(&a.end)));
 
-        let mut kept: Vec<Edit> = Vec::with_capacity(self.edits.len());
+        let mut kept: Vec<Edit> = Vec::with_capacity(before);
 
         for edit in self.edits.drain(..) {
             if kept.iter().all(|other| !other.overlaps(&edit)) {
@@ -100,7 +103,11 @@ impl EditSet {
             }
         }
 
+        let dropped = kept.len() < before;
+
         self.edits = kept;
+
+        dropped
     }
 
     /// Apply every edit to `source`, producing the new text.

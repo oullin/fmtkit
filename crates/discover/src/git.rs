@@ -240,6 +240,7 @@ pub(crate) fn all_stream(
                 if ic
                     && let Some(idx_rel) = tracked.exact_rel(&file.rel)
                     && idx_rel != file.rel
+                    && is_same_or_missing(&root.join(idx_rel), &file.abs)
                     && let Ok(mut list) = superseded.lock()
                 {
                     list.push(idx_rel.to_owned());
@@ -282,6 +283,28 @@ pub(crate) fn all_stream(
     superseded.dedup();
 
     Ok((walked.modules, superseded))
+}
+
+/// Whether `idx_path` is missing on disk or refers to the same inode as
+/// `work_path` (a genuine case-only rename rather than two distinct files that
+/// differ only in case on a case-sensitive filesystem).
+fn is_same_or_missing(idx_path: &Path, work_path: &Path) -> bool {
+    let Ok(idx_meta) = fs::symlink_metadata(idx_path) else {
+        return true;
+    };
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        fs::symlink_metadata(work_path).is_ok_and(|work_meta| idx_meta.dev() == work_meta.dev() && idx_meta.ino() == work_meta.ino())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (idx_meta, work_path);
+        true
+    }
 }
 
 /// The index's regular files, each flagged once a walk passes it.
@@ -1044,5 +1067,9 @@ mod tests {
         assert_eq!(seen, vec![("a.ts".to_owned(), true), ("main.go".to_owned(), true), ("untracked.ts".to_owned(), false)]);
         assert_eq!(disc.discovery.modules, vec![String::new()]);
         assert!(disc.discovery.git);
+
+        assert!(super::is_same_or_missing(&root.join("missing.ts"), &root.join("a.ts")));
+        assert!(super::is_same_or_missing(&root.join("a.ts"), &root.join("a.ts")));
+        assert!(!super::is_same_or_missing(&root.join("a.ts"), &root.join("untracked.ts")));
     }
 }

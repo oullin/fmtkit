@@ -630,4 +630,15 @@ fn check_mode_and_fence_prescan_cover_plain_and_fenced_hosts() {
     .expect("vue check");
 
     assert!(vue.output.contains("const a = 1"), "{}", vue.output);
+
+    let html = format_host_for_check("plain.html", Lang::Html, "<div>  hello</div>", &TsFormat::default()).expect("plain html");
+
+    assert_eq!(html.applied, ["markup"]);
+
+    let md_fences = format_host_for_check("doc.md", Lang::Markdown, "#  Hi\n\n```ts\nconst x=1\n```\n\n```css\na{color:red}\n```\n", &TsFormat::default())
+        .expect("fenced md");
+
+    assert!(md_fences.applied.contains(&"markdown"));
+    assert!(md_fences.applied.contains(&"embedded"));
+    assert!(md_fences.applied.contains(&"css"));
 }

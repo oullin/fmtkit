@@ -650,6 +650,7 @@ dependencies = [
  "fmtkit-core",
  "postcard",
  "rustc-hash",
+ "rustix",
  "serde",
  "tempfile",
 ]
@@ -696,6 +697,7 @@ dependencies = [
 name = "fmtkit-engine"
 version = "2.7.1"
 dependencies = [
+ "crossbeam-channel",
  "fmtkit-cache",
  "fmtkit-config",
  "fmtkit-core",
@@ -706,6 +708,7 @@ dependencies = [
  "fmtkit-ts",
  "rayon",
  "rustc-hash",
+ "rustix",
  "similar",
  "tempfile",
  "thiserror",

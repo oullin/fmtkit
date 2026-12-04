@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 use fmtkit_core::{Diagnostic, EditSet, Lang, LineIndex};
 
-pub use oxc_bridge::{NKZW_TYPE_AWARE, POLICY, PROGRAM_RULE, SYNTAX_RULE, UNUSED_DIRECTIVE_RULE};
+pub use oxc_bridge::{NKZW_TYPE_AWARE, POLICY, PROGRAM_RULE, SYNTAX_RULE, UNUSED_DIRECTIVE_RULE, has_type_aware_config};
 pub use type_aware::TypeAwareError;
 
 /// How many fix-and-relint rounds `lint` runs before giving up on convergence.
@@ -265,7 +265,7 @@ impl Linter {
 
                 allocator.reset();
 
-                let can_narrow = self.natives.unused_directives.is_none() || !next.contains("-disable");
+                let can_narrow = self.natives.unused_directives.is_none() || (!next.contains("eslint-disable") && !next.contains("oxlint-disable"));
                 let narrow = can_narrow && (report_original || round >= 1);
                 let relinted = if narrow {
                     need_final_check = !report_original;
@@ -590,5 +590,41 @@ mod tests {
         let bad_inner = FixUnit { start: 1, end: 4, edits: vec![Edit::new(1, 3, "x"), Edit::new(2, 4, "y")], pieces: Vec::new() };
 
         assert_eq!(apply_fixes("hello", vec![bad_outer, bad_inner]), None);
+    }
+
+    #[test]
+    fn multiline_directive_removal_matches_between_check_and_format_modes() {
+        let mut config = Lint { bundled: false, ..Lint::default() };
+
+        config.rules.insert("no-restricted-imports".into(), serde_json::json!(["error", "fs"]));
+        config.rules.insert("unicorn/prefer-node-protocol".into(), serde_json::json!("error"));
+        config.rules.insert("unused-directive".into(), serde_json::json!("error"));
+
+        let linter = Linter::new(&config).expect("linter");
+        let source = "// oxlint-disable-next-line no-restricted-imports\nimport\n  \"fs\";\n";
+        let fmt_out = linter.lint_for("a.ts", Lang::Ts, source, true, false);
+        let chk_out = linter.lint_for("a.ts", Lang::Ts, source, true, true);
+
+        assert_eq!(chk_out.fixed, fmt_out.fixed);
+    }
+
+    #[test]
+    fn has_type_aware_config_detects_presets_and_individual_rules() {
+        let mut config = Lint::default();
+
+        assert!(!crate::has_type_aware_config(&config));
+
+        config.rules.insert("eslint/eqeqeq".into(), serde_json::json!("error"));
+        assert!(!crate::has_type_aware_config(&config));
+
+        config.rules.insert("typescript/no-floating-promises".into(), serde_json::json!("off"));
+        assert!(!crate::has_type_aware_config(&config));
+
+        config.rules.insert("typescript/no-floating-promises".into(), serde_json::json!("error"));
+        assert!(crate::has_type_aware_config(&config));
+
+        config.rules.clear();
+        config.type_aware = Some(fmtkit_config::TypeAwarePreset::Nkzw);
+        assert!(crate::has_type_aware_config(&config));
     }
 }

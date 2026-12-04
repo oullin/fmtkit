@@ -19,6 +19,10 @@ impl Progress {
         self.notify(0);
     }
 
+    pub(crate) fn add_total(&self, delta: usize) {
+        self.total.fetch_add(delta, Ordering::Relaxed);
+    }
+
     pub(crate) fn tick(&self) {
         let done = self.done.fetch_add(1, Ordering::Relaxed) + 1;
 

@@ -506,6 +506,27 @@ pub fn type_aware(key: &str) -> bool {
     OXC_RULES.tsgolint.contains(rule)
 }
 
+/// Whether `config` enables any type-aware rule via `type_aware` preset or an
+/// individual entry in `[lint.rules]`.
+pub fn has_type_aware_config(config: &fmtkit_config::Lint) -> bool {
+    if config.type_aware.is_some() {
+        return true;
+    }
+
+    config.rules.iter().any(|(name, setting)| {
+        if !type_aware(&normalize_rule_name(name)) {
+            return false;
+        }
+
+        let severity = match setting {
+            Value::Array(items) => items.first(),
+            other => Some(other),
+        };
+
+        !matches!(severity.and_then(|s| AllowWarnDeny::try_from(s).ok()), Some(AllowWarnDeny::Allow))
+    })
+}
+
 /// The type-aware rule a disable directive names, by its bare name. oxc_linter
 /// matches a directive name to a rule by its last `/` segment, so a bare
 /// `no-floating-promises` names the type-aware rule as well as

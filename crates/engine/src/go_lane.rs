@@ -1,6 +1,4 @@
-use std::fs::File;
-use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{OnceLock, mpsc};
 use std::thread;
@@ -13,6 +11,7 @@ use fmtkit_core::{FileOutcome, Lang, Mode, is_test_file};
 use fmtkit_discover::SourceFile;
 use fmtkit_go::{GoError, Helper, Limits, NativeOutcome, Reply, Request, Steps, Ticket, locate_helper, try_process, verify_helper};
 
+use crate::io_read::{IoGate, ReadFile, RootDir};
 use crate::{Run, write};
 
 enum Pending<'f> {
@@ -20,57 +19,106 @@ enum Pending<'f> {
     Waiting { file: &'f SourceFile, fresh: Fresh, ticket: Ticket },
 }
 
-/// Read `path` into `buf` using the git-index `size_hint` when available so
-/// regular files finish in `open` + 1 `read` + `close` (no `fstat`, no second
-/// EOF `read` syscall).
-fn read_file_into(path: &Path, size_hint: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
-    buf.clear();
+/// Result of attempting to process an already-read Go file natively.
+pub(crate) enum NativeDispatch {
+    Generated,
+    Done(FileOutcome),
+    Fallback(Steps),
+}
 
-    let mut file = File::open(path)?;
-    let hint = usize::try_from(size_hint).unwrap_or(0);
+pub(crate) fn base_steps(config: &Config, check_mode: bool) -> Steps {
+    Steps {
+        spacing: config.go.spacing,
+        gofmt: config.go.gofmt,
+        goimports: config.go.goimports,
+        resolve_imports: config.go.resolve_imports,
+        check_mode,
+        read_from_disk: false,
+        ..checks(config)
+    }
+}
 
-    if hint > 0 {
-        let cap = hint + 1;
-
-        if buf.capacity() < cap {
-            buf.reserve(cap - buf.capacity());
-        }
-
-        buf.resize(cap, 0);
-
-        let mut total = 0;
-
-        while total < cap {
-            let n = file.read(&mut buf[total..])?;
-
-            if n == 0 {
-                buf.truncate(total);
-
-                return Ok(());
-            }
-
-            total += n;
-        }
-
-        // File grew since index snapshot: finish reading the rest.
-        file.read_to_end(buf)?;
-
-        return Ok(());
+pub(crate) fn process_native_bytes(run: &Run<'_>, base: Steps, file: &SourceFile, bytes: &[u8]) -> NativeDispatch {
+    if std::str::from_utf8(bytes).is_ok_and(fmtkit_discover::is_generated) {
+        return NativeDispatch::Generated;
     }
 
-    file.read_to_end(buf)?;
+    let mut file_steps = base;
 
-    Ok(())
+    file_steps.complexity = !is_test_file(&file.abs);
+
+    match try_process(&file.rel, bytes, file_steps) {
+        NativeOutcome::Done(reply) => NativeDispatch::Done(reply_to_outcome(run, file, reply)),
+        NativeOutcome::Fallback => NativeDispatch::Fallback(file_steps),
+    }
+}
+
+/// Consume streamed Go fallback files, spawning `fmtkit-go-helper` lazily on
+/// the first fallback. If no file falls back and `had_go_file` is set, verifies
+/// the helper banner directly.
+pub(crate) fn run_fallback_stream(
+    run: &Run<'_>,
+    go_helper: Option<&Path>,
+    fb_rx: crossbeam_channel::Receiver<(SourceFile, Vec<u8>, Steps)>,
+    had_go_file: &AtomicBool,
+) -> Result<Vec<FileOutcome>, GoError> {
+    let Ok(first) = fb_rx.recv() else {
+        if had_go_file.load(Ordering::Relaxed) {
+            verify_helper(go_helper)?;
+        }
+
+        return Ok(Vec::new());
+    };
+
+    let helper = Helper::spawn(go_helper)?;
+    let (mut sender, rx) = helper.start_stream()?;
+    let mut fb_files = Vec::new();
+
+    let mut push_one = |(file, source, file_steps): (SourceFile, Vec<u8>, Steps)| -> Result<(), GoError> {
+        let req = Request { rel: file.rel.clone(), abs: file.abs.clone(), source, steps: file_steps };
+
+        fb_files.push(file);
+        sender.push(req)?;
+
+        Ok(())
+    };
+
+    push_one(first)?;
+
+    for item in fb_rx {
+        push_one(item)?;
+    }
+
+    let _ = sender.finish();
+
+    let mut out = Vec::with_capacity(fb_files.len());
+
+    for _ in 0..fb_files.len() {
+        let (index, reply) = rx.recv()?;
+        let file = &fb_files[index];
+
+        run.progress.tick();
+
+        if !reply.generated {
+            out.push(reply_to_outcome(run, file, reply));
+        }
+    }
+
+    helper.shutdown()?;
+
+    Ok(out)
 }
 
 /// Look every Go file up in the cache and stream misses straight to the helper
 /// as they are read, then collect the replies. When the cache is disabled
-/// (`--no-cache`), the helper reads files directly from disk across its worker
-/// pool in one batched submission — avoiding 25+ MB of pipe copies and
-/// duplicate disk reads. When the cache is enabled, the helper is started
-/// lazily on the first cache miss, so a warm run never starts or stops it.
+/// (`--no-cache`), every Go file is processed natively in Rust across Rayon
+/// workers with bounded-concurrency `openat` reads, lazily streaming only
+/// fallback files to `fmtkit-go-helper`. When the cache is enabled, the helper
+/// is started lazily on the first fallback, so a warm run never starts or stops it.
 pub fn process(
     run: &Run<'_>,
+    root: &RootDir,
+    gate: &IoGate,
     go_helper: Option<&Path>,
     eager_helper: Option<Result<Helper, GoError>>,
     files: &[SourceFile],
@@ -79,10 +127,11 @@ pub fn process(
     let check_mode = run.mode == Mode::Check;
 
     if !run.cache.is_enabled() {
-        return process_uncached(run, go_helper, eager_helper, files, check_mode, pool);
+        return process_uncached(run, root, gate, go_helper, eager_helper, files, check_mode, pool);
     }
 
     let helper_cell: OnceLock<Result<Helper, String>> = OnceLock::new();
+    let located_cell: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     let spawn_err: OnceLock<GoError> = OnceLock::new();
     let had_miss = AtomicBool::new(false);
     let mut eager_err: Option<GoError> = None;
@@ -97,8 +146,9 @@ pub fn process(
         None => {}
     }
 
-    let pending: Result<Vec<Pending<'_>>, GoError> =
-        pool.install(|| files.par_iter().map(|file| read_and_submit(run, go_helper, &helper_cell, &spawn_err, &had_miss, check_mode, file)).collect());
+    let pending: Result<Vec<Pending<'_>>, GoError> = pool.install(|| {
+        files.par_iter().map(|file| read_and_submit(run, go_helper, &located_cell, &helper_cell, &spawn_err, &had_miss, check_mode, file)).collect()
+    });
 
     let helper = helper_cell.into_inner().and_then(Result::ok);
     let pending = match pending {
@@ -121,7 +171,9 @@ pub fn process(
             return Err(err);
         }
 
-        verify_helper(go_helper)?;
+        let located = located_cell.get().and_then(|r| r.as_ref().ok()).map(PathBuf::as_path).or(go_helper);
+
+        verify_helper(located)?;
     }
 
     Ok(outcomes)
@@ -137,7 +189,7 @@ fn run_fallback_worker(
     go_helper: Option<&Path>,
     eager_helper: Option<Result<Helper, GoError>>,
     files: &[SourceFile],
-    fb_rx: &mpsc::Receiver<(usize, Vec<u8>, Steps)>,
+    fb_rx: mpsc::Receiver<(usize, Vec<u8>, Steps)>,
 ) -> Result<Vec<FileOutcome>, GoError> {
     let Ok(first) = fb_rx.recv() else {
         match eager_helper {
@@ -191,8 +243,11 @@ fn run_fallback_worker(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_uncached(
     run: &Run<'_>,
+    root: &RootDir,
+    gate: &IoGate,
     go_helper: Option<&Path>,
     eager_helper: Option<Result<Helper, GoError>>,
     files: &[SourceFile],
@@ -203,15 +258,7 @@ fn process_uncached(
         return Ok(Vec::new());
     }
 
-    let base_steps = Steps {
-        spacing: run.config.go.spacing,
-        gofmt: run.config.go.gofmt,
-        goimports: run.config.go.goimports,
-        resolve_imports: run.config.go.resolve_imports,
-        check_mode,
-        read_from_disk: false,
-        ..checks(run.config)
-    };
+    let base = base_steps(run.config, check_mode);
 
     // Sort indices by size descending (zero-syscall LPT from git index) so
     // large files and any large fallbacks start at t=0.
@@ -226,11 +273,11 @@ fn process_uncached(
     let fallback_helper_path = located.as_deref().or(go_helper);
 
     let (fb_tx, fb_rx) = mpsc::channel::<(usize, Vec<u8>, Steps)>();
-    let workers = pool.current_num_threads().min(files.len()).min(8);
+    let workers = pool.current_num_threads().min(files.len());
     let next = AtomicUsize::new(0);
 
     let (native_outcomes, fallback_outcomes) = thread::scope(|s| {
-        let fallback_thread = s.spawn(move || run_fallback_worker(run, fallback_helper_path, eager_helper, files, &fb_rx));
+        let fallback_thread = s.spawn(move || run_fallback_worker(run, fallback_helper_path, eager_helper, files, fb_rx));
 
         let native: Vec<FileOutcome> = pool.install(|| {
             (0..workers)
@@ -250,29 +297,30 @@ fn process_uncached(
                         let file_idx = order[pos];
                         let file = &files[file_idx];
 
-                        if let Err(e) = read_file_into(&file.abs, file.size, &mut read_buf) {
-                            run.progress.tick();
-                            local.push(FileOutcome::failed(&file.rel, Some(Lang::Go), format!("read: {e}")));
-
-                            continue;
-                        }
-
-                        if std::str::from_utf8(&read_buf).is_ok_and(fmtkit_discover::is_generated) {
-                            run.progress.tick();
-
-                            continue;
-                        }
-
-                        let mut file_steps = base_steps;
-
-                        file_steps.complexity = !is_test_file(&file.abs);
-
-                        match try_process(&file.rel, &read_buf, file_steps) {
-                            NativeOutcome::Done(reply) => {
+                        match root.read_into(gate, &file.rel, &file.abs, file.size, false, &mut read_buf) {
+                            ReadFile::Ok => {}
+                            ReadFile::Skip => {
                                 run.progress.tick();
-                                local.push(reply_to_outcome(run, file, reply));
+
+                                continue;
                             }
-                            NativeOutcome::Fallback => {
+                            ReadFile::Err(e) => {
+                                run.progress.tick();
+                                local.push(FileOutcome::failed(&file.rel, Some(Lang::Go), format!("read: {e}")));
+
+                                continue;
+                            }
+                        }
+
+                        match process_native_bytes(run, base, file, &read_buf) {
+                            NativeDispatch::Generated => {
+                                run.progress.tick();
+                            }
+                            NativeDispatch::Done(outcome) => {
+                                run.progress.tick();
+                                local.push(outcome);
+                            }
+                            NativeDispatch::Fallback(file_steps) => {
                                 let _ = tx.send((file_idx, read_buf.clone(), file_steps));
                             }
                         }
@@ -339,9 +387,11 @@ fn collect(run: &Run<'_>, pending: Vec<Pending<'_>>) -> Result<Vec<FileOutcome>,
     Ok(outcomes)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_and_submit<'f>(
     run: &Run<'_>,
     go_helper: Option<&Path>,
+    located_cell: &OnceLock<Result<PathBuf, String>>,
     helper_cell: &OnceLock<Result<Helper, String>>,
     spawn_err: &OnceLock<GoError>,
     had_miss: &AtomicBool,
@@ -359,7 +409,23 @@ fn read_and_submit<'f>(
     }
 
     had_miss.store(true, Ordering::Relaxed);
-    let located_path = if helper_cell.get().is_none() { Some(locate_helper(go_helper)?) } else { None };
+
+    let located_path = if helper_cell.get().is_none() {
+        match located_cell.get_or_init(|| match locate_helper(go_helper) {
+            Ok(path) => Ok(path),
+            Err(err) => {
+                let msg = err.to_string();
+                let _ = spawn_err.set(err);
+
+                Err(msg)
+            }
+        }) {
+            Ok(path) => Some(path.as_path()),
+            Err(msg) => return Err(GoError::Spawn(msg.clone())),
+        }
+    } else {
+        None
+    };
 
     let mut steps = steps(run.config, &file.abs);
 
@@ -369,7 +435,7 @@ fn read_and_submit<'f>(
         return Ok(Pending::Done(Some(finish(run, file, &fresh, reply))));
     }
 
-    let spawn_path = located_path.as_deref().or(go_helper);
+    let spawn_path = located_path.or(go_helper);
     let helper = match helper_cell.get_or_init(|| match Helper::spawn(spawn_path) {
         Ok(helper) => Ok(helper),
         Err(err) => {

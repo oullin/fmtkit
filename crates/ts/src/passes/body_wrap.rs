@@ -10,16 +10,15 @@ use crate::syntax::{indent_unit, line_indent};
 
 /// Wrap each unbraced loop, `with`, and `if` body; an `else if` link stays.
 /// Nested candidates are dropped here and picked up on the next run.
-pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
+pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> (EditSet, bool) {
     let mut collector = Bodies { text, unit: None, edits: EditSet::new() };
 
     collector.visit_program(program);
 
     let mut edits = collector.edits;
+    let had_overlap = edits.retain_non_overlapping();
 
-    edits.retain_non_overlapping();
-
-    edits
+    (edits, had_overlap)
 }
 
 struct Bodies<'t> {

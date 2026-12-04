@@ -416,7 +416,7 @@ impl Round<'_> {
                     let output = self.run_stage(allocator, stage.step, &text, program)?;
 
                     match output {
-                        Some(output) if output != text => {
+                        Some((output, had_overlap)) if output != text => {
                             if expected.is_none() {
                                 expected = Some(fingerprint(&text, program));
                             }
@@ -430,6 +430,14 @@ impl Round<'_> {
 
                             if !round_applied.contains(&stage.step.name()) {
                                 round_applied.push(stage.step.name());
+                            }
+
+                            if !had_overlap {
+                                if stage.step == Step::Pass(Pass::BodyWrap) {
+                                    body_wrap_settled = true;
+                                }
+
+                                cursor = Cursor { stage: cursor.stage + 1, runs: 0 };
                             }
 
                             break;
@@ -561,21 +569,27 @@ impl Round<'_> {
         converge
             && extra_rounds > 0
             && round_applied.is_empty()
-            && is_format_idempotent(text, program)
+            && is_format_idempotent(text, program, self.check_mode)
             && ((self.check_mode && all_applied.contains(&Step::Format.name())) || last == Some(Step::Format))
     }
 
-    fn run_stage(&self, allocator: &Allocator, step: Step, text: &str, program: &Program<'_>) -> Result<Option<String>, TsError> {
+    fn run_stage(&self, allocator: &Allocator, step: Step, text: &str, program: &Program<'_>) -> Result<Option<(String, bool)>, TsError> {
         match step {
             Step::Pass(pass) => {
-                let edits = pass.edits(text, program, self.declaration);
+                let (edits, had_overlap) = pass.edits_with_overlap(text, program, self.declaration);
 
-                if edits.is_empty() { Ok(None) } else { edits.apply(text).map(Some).map_err(|conflict| invariant(step, conflict.to_string())) }
+                if edits.is_empty() {
+                    Ok(None)
+                } else {
+                    edits.apply(text).map(|out| Some((out, had_overlap))).map_err(|conflict| invariant(step, conflict.to_string()))
+                }
             }
             Step::Format => {
                 let input = template_line_breaks(text, program);
 
-                format(allocator, &input, self.source_type, self.js_options.clone(), &self.services).map(Some).map_err(|message| invariant(step, message))
+                format(allocator, &input, self.source_type, self.js_options.clone(), &self.services)
+                    .map(|out| Some((out, false)))
+                    .map_err(|message| invariant(step, message))
             }
         }
     }
@@ -596,7 +610,7 @@ fn invariant(step: Step, message: String) -> TsError {
 /// be a no-op: no embedded-language templates and no inline trailing `//`
 /// comment (where oxfmt can relocate a comment and collapse lines on a second
 /// pass, e.g. `a<a//\n<a>`).
-fn is_format_idempotent(text: &str, program: &Program<'_>) -> bool {
+fn is_format_idempotent(text: &str, program: &Program<'_>, check_mode: bool) -> bool {
     if may_have_embedded_template(text) {
         return false;
     }
@@ -608,8 +622,15 @@ fn is_format_idempotent(text: &str, program: &Program<'_>) -> bool {
 
         let start = comment.span.start as usize;
         let line_start = text[..start].rfind('\n').map_or(0, |pos| pos + 1);
+        let before = text[line_start..start].trim_end_matches([' ', '\t']);
 
-        if !text[line_start..start].trim_end_matches([' ', '\t']).is_empty() {
+        if before.is_empty() {
+            continue;
+        }
+
+        let safe = check_mode && matches!(before.as_bytes().last(), Some(b';' | b',' | b'{' | b'}' | b')' | b']' | b'\'' | b'"'));
+
+        if !safe {
             return false;
         }
     }

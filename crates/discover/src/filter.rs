@@ -36,6 +36,21 @@ impl Filter {
         self.prefixes.iter().flatten().map(|prefix| format!(":(top,literal){prefix}").into()).collect()
     }
 
+    /// Fast pre-check on a file basename: whether a file with this name could
+    /// ever be kept as a source file or Go module marker.
+    pub(crate) fn wants_filename(&self, name: &str) -> bool {
+        if name == "go.mod" {
+            return true;
+        }
+
+        let path = Path::new(name);
+        let Some(lang) = Lang::from_path(path) else {
+            return false;
+        };
+
+        (self.lanes.is_empty() || self.lanes.contains(&lang.lane())) && !is_declaration(path)
+    }
+
     /// The file at `rel`, if it is a source fmtkit owns and the scope covers it.
     pub(crate) fn source_file(&self, rel: &str) -> Option<SourceFile> {
         let path = Path::new(rel);
@@ -59,7 +74,7 @@ impl Filter {
             return None;
         }
 
-        Some(SourceFile { rel: rel.to_owned(), abs: self.root.join(path), lang })
+        Some(SourceFile { rel: rel.to_owned(), abs: self.root.join(path), lang, size: 0 })
     }
 
     /// Whether a walk should descend into the directory at `rel`, whose parents

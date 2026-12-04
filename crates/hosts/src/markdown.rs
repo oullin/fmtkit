@@ -3,6 +3,8 @@
 //! document, spliced back under their container prefixes (list indent,
 //! `> `), and the document is printed once more so fence lengths settle.
 
+use std::cell::RefCell;
+
 use fmtkit_config::TsFormat;
 use oxc_allocator::Allocator;
 use oxc_formatter_core::LineEnding;
@@ -40,16 +42,40 @@ pub(crate) fn format(text: &str, options: &TsFormat, scripts: ScriptFormatter<'_
     Ok(reprinted)
 }
 
+const MAX_RETAINED_ALLOCATOR: usize = 4 << 20;
+
+thread_local! {
+    static MD_ALLOCATOR: RefCell<Allocator> = RefCell::new(Allocator::default());
+}
+
+fn with_allocator<T>(f: impl FnOnce(&Allocator) -> T) -> T {
+    MD_ALLOCATOR.with(|cell| {
+        if let Ok(mut allocator) = cell.try_borrow_mut() {
+            let result = f(&allocator);
+
+            if allocator.capacity() > MAX_RETAINED_ALLOCATOR {
+                *allocator = Allocator::default();
+            } else {
+                allocator.reset();
+            }
+
+            result
+        } else {
+            f(&Allocator::default())
+        }
+    })
+}
+
 fn print(text: &str, options: &TsFormat) -> Result<String, HostError> {
-    let allocator = Allocator::default();
+    with_allocator(|allocator| {
+        let formatted = oxc_formatter_markdown::format(allocator, text, markdown_options(options)).map_err(|diagnostic| {
+            let offset = diagnostic.labels.first().map_or(0, |label| usize::try_from(label.offset()).unwrap_or(usize::MAX));
 
-    let formatted = oxc_formatter_markdown::format(&allocator, text, markdown_options(options)).map_err(|diagnostic| {
-        let offset = diagnostic.labels.first().map_or(0, |label| usize::try_from(label.offset()).unwrap_or(usize::MAX));
+            syntax_error(text, offset, diagnostic.message.to_string())
+        })?;
 
-        syntax_error(text, offset, diagnostic.message.to_string())
-    })?;
-
-    formatted.print().map(oxc_formatter_core::Printed::into_code).map_err(|error| syntax_error(text, 0, error.to_string()))
+        formatted.print().map(oxc_formatter_core::Printed::into_code).map_err(|error| syntax_error(text, 0, error.to_string()))
+    })
 }
 
 /// Prettier's Markdown defaults (`proseWrap: "preserve"`) on the shared layout.
@@ -72,85 +98,131 @@ struct Splice {
     body: String,
 }
 
+/// Conservative fast scan for any fenced code block whose info string starts
+/// with a language tag [`Embedded::from_tag`] recognises. Never has false
+/// negatives, allowing [`format_fences`] to skip re-parsing documents with no
+/// script or style fences.
+pub(crate) fn has_supported_fence(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+
+    while i + 2 < bytes.len() {
+        let ch = bytes[i];
+
+        if (ch == b'`' || ch == b'~') && bytes[i + 1] == ch && bytes[i + 2] == ch {
+            i += 3;
+
+            while i < bytes.len() && bytes[i] == ch {
+                i += 1;
+            }
+
+            while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+                i += 1;
+            }
+
+            let start = i;
+
+            while i < bytes.len() && !matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b'`' | b'~') {
+                i += 1;
+            }
+
+            if i > start && Embedded::from_tag(&text[start..i]).is_some() {
+                return true;
+            }
+
+            continue;
+        }
+
+        i += 1;
+    }
+
+    false
+}
+
 /// Format every script and style fence of a printed document. `None` when no
 /// fence changed; otherwise the new text and the steps that changed it.
 fn format_fences(printed: &str, options: &TsFormat, scripts: ScriptFormatter<'_>) -> Option<(String, Vec<&'static str>)> {
-    let allocator = Allocator::default();
-    let parsed = oxc_formatter_markdown::parse_for_format(&allocator, printed).ok()?;
-    let source = parsed.source;
-
-    // The parser sees the document without its byte order mark.
-    let base = printed.len().checked_sub(source.len())?;
-    let mut fences = Vec::new();
-
-    collect_fences(&parsed.root.children, &mut fences);
-
-    let mut splices = Vec::new();
-    let mut steps = Vec::new();
-
-    for fence in fences {
-        let CodeBlockKind::Fenced { lang: Some(lang), .. } = fence.kind else {
-            continue;
-        };
-
-        let Some(embedded) = Embedded::from_tag(lang.slice(source)) else {
-            continue;
-        };
-
-        let content = Segment::join(source, &fence.lines);
-
-        if content.trim().is_empty() {
-            continue;
-        }
-
-        let formatted = match embedded {
-            Embedded::Script(lang) => scripts(lang, &content, options).ok(),
-            Embedded::Style(variant) => css::format(&content, variant, options, usize::from(options.print_width)),
-        };
-
-        let Some(formatted) = formatted else {
-            continue;
-        };
-
-        let formatted = formatted.trim_end_matches('\n');
-
-        if formatted == content || formatted.trim().is_empty() {
-            continue;
-        }
-
-        let Some(splice) = splice(source, fence, formatted) else {
-            continue;
-        };
-
-        let step = if matches!(embedded, Embedded::Script(_)) { "embedded" } else { "css" };
-
-        if !steps.contains(&step) {
-            steps.push(step);
-        }
-
-        splices.push(splice);
-    }
-
-    if splices.is_empty() {
+    if !has_supported_fence(printed) {
         return None;
     }
 
-    // Copy from the printed text, not `source`, whose front matter is blanked.
-    let (bom, body) = printed.split_at(base);
-    let mut out = String::with_capacity(printed.len());
-    let mut cursor = 0;
+    with_allocator(|allocator| {
+        let parsed = oxc_formatter_markdown::parse_for_format(allocator, printed).ok()?;
+        let source = parsed.source;
 
-    out.push_str(bom);
+        // The parser sees the document without its byte order mark.
+        let base = printed.len().checked_sub(source.len())?;
+        let mut fences = Vec::new();
 
-    for splice in &splices {
-        out.push_str(&body[cursor..splice.start]);
-        out.push_str(&splice.body);
-        cursor = splice.end;
-    }
+        collect_fences(&parsed.root.children, &mut fences);
 
-    out.push_str(&body[cursor..]);
+        let mut splices = Vec::new();
+        let mut steps = Vec::new();
 
-    Some((out, steps))
+        for fence in fences {
+            let CodeBlockKind::Fenced { lang: Some(lang), .. } = fence.kind else {
+                continue;
+            };
+
+            let Some(embedded) = Embedded::from_tag(lang.slice(source)) else {
+                continue;
+            };
+
+            let content = Segment::join(source, &fence.lines);
+
+            if content.trim().is_empty() {
+                continue;
+            }
+
+            let formatted = match embedded {
+                Embedded::Script(lang) => scripts(lang, &content, options).ok(),
+                Embedded::Style(variant) => css::format(&content, variant, options, usize::from(options.print_width)),
+            };
+
+            let Some(formatted) = formatted else {
+                continue;
+            };
+
+            let formatted = formatted.trim_end_matches('\n');
+
+            if formatted == content || formatted.trim().is_empty() {
+                continue;
+            }
+
+            let Some(splice) = splice(source, fence, formatted) else {
+                continue;
+            };
+
+            let step = if matches!(embedded, Embedded::Script(_)) { "embedded" } else { "css" };
+
+            if !steps.contains(&step) {
+                steps.push(step);
+            }
+
+            splices.push(splice);
+        }
+
+        if splices.is_empty() {
+            return None;
+        }
+
+        // Copy from the printed text, not `source`, whose front matter is blanked.
+        let (bom, body) = printed.split_at(base);
+        let mut out = String::with_capacity(printed.len());
+        let mut cursor = 0;
+
+        out.push_str(bom);
+
+        for splice in &splices {
+            out.push_str(&body[cursor..splice.start]);
+            out.push_str(&splice.body);
+            cursor = splice.end;
+        }
+
+        out.push_str(&body[cursor..]);
+
+        Some((out, steps))
+    })
 }
 
 /// Every fenced code block, in document order, at any container depth.

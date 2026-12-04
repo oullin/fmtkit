@@ -1,7 +1,7 @@
 //! `sort-interfaces` and `sort-object-types`: one sorter over type members.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{PropertyKey, TSSignature, TSType};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, AstNodes, NodeId};
 use oxc_span::GetSpan;
 use serde_json::{Value, json};
@@ -71,6 +71,14 @@ impl Rule for SortObjectTypes {
         if self.interfaces { "perfectionist/sort-interfaces" } else { "perfectionist/sort-object-types" }
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        if self.interfaces { Some(&[AstType::TSInterfaceDeclaration]) } else { Some(&[AstType::TSTypeLiteral]) }
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let nodes = ctx.semantic.nodes();
         let (elements, parents) = match node.kind() {
@@ -100,7 +108,7 @@ impl Rule for SortObjectTypes {
                 && when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id()))
         });
         let messages = if self.interfaces { INTERFACE_MESSAGES } else { OBJECT_TYPE_MESSAGES };
-        let problems = sort(src, &file, options, elements, messages);
+        let problems = sort(src, &file, options, elements, messages, ctx.fix, ctx.collect_diagnostics);
 
         emit(ctx, problems);
     }
@@ -200,9 +208,11 @@ fn is_function(ty: &TSType<'_>) -> bool {
     }
 }
 
-fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_>], messages: Messages) -> Vec<Problem> {
-    let mut items: Vec<Item> = Vec::new();
+fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_>], messages: Messages, want_fix: bool, want_message: bool) -> Vec<Problem> {
+    let mut items: Vec<Item> = Vec::with_capacity(elements.len());
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
+    let has_groups = options.has_groups();
+    let uses_value = options.uses_value();
 
     for element in elements {
         if matches!(element, TSSignature::TSCallSignatureDeclaration(_) | TSSignature::TSConstructSignatureDeclaration(_)) {
@@ -246,7 +256,11 @@ fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_
             TSSignature::TSPropertySignature(signature) => signature.type_annotation.as_ref().map(|annotation| src.text_of(annotation.type_annotation.span())),
             _ => None,
         };
-        let group = options.compute_group(&predefined_groups(&selectors, &modifiers), |matcher| matcher.matches(&name, value, &selectors, &modifiers));
+        let group = if has_groups {
+            options.compute_group(&predefined_groups(&selectors, &modifiers), |matcher| matcher.matches(&name, value, &selectors, &modifiers))
+        } else {
+            "unknown".to_owned()
+        };
 
         if should_partition(src, &options.partition_comment, options.partition_newline, last, span) {
             partitions.push(Vec::new());
@@ -259,7 +273,7 @@ fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_
         items.push(Item {
             span,
             name,
-            value: value.unwrap_or_default().to_owned(),
+            value: if uses_value { value.unwrap_or_default().to_owned() } else { String::new() },
             size: size(src, span),
             group,
             partition: partitions.len(),
@@ -278,6 +292,11 @@ fn sort(src: Src<'_>, file: &File, options: &Options, elements: &[TSSignature<'_
     };
     let all: Vec<usize> = (0..items.len()).collect();
     let report = Report { src, options, items: &items, messages, partition_comment: &options.partition_comment };
+    let ordered = ordering(false);
 
-    report.run(&all, &ordering(false), &ordering(true))
+    if items.iter().any(|item| item.disabled) {
+        report.run(&all, &ordered, &ordering(true), want_fix, want_message)
+    } else {
+        report.run(&all, &ordered, &ordered, want_fix, want_message)
+    }
 }

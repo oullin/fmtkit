@@ -1,7 +1,7 @@
 //! `sort-heritage-clauses`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::TSTypeName;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::Span;
 use serde_json::{Value, json};
@@ -59,6 +59,14 @@ impl Rule for SortHeritageClauses {
         "perfectionist/sort-heritage-clauses"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSInterfaceDeclaration, AstType::Class])
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let clauses: Vec<(Span, &TSTypeName<'a>)> = match node.kind() {
             AstKind::TSInterfaceDeclaration(declaration) => declaration.extends.iter().map(|clause| (clause.span, &clause.type_name)).collect(),
@@ -77,7 +85,7 @@ impl Rule for SortHeritageClauses {
             .select(|options| options.when.all_names_match(&names) && options.when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id())));
         let file = File::new(ctx, &self.base.directive);
         let spans: Vec<Span> = clauses.iter().map(|(span, _)| *span).collect();
-        let problems = sort(ctx.source(), &file, options, &spans, names);
+        let problems = sort(ctx.source(), &file, options, &spans, names, ctx.fix, ctx.collect_diagnostics);
 
         emit(ctx, problems);
     }
@@ -92,7 +100,7 @@ fn last_name(name: &TSTypeName<'_>) -> Option<String> {
     }
 }
 
-fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<String>) -> Vec<Problem> {
+fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<String>, want_fix: bool, want_message: bool) -> Vec<Problem> {
     let src = file.src(text);
     let mut items: Vec<Item> = Vec::with_capacity(spans.len());
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
@@ -115,13 +123,20 @@ fn sort(text: &str, file: &File, options: &Options, spans: &[Span], names: Vec<S
     let sorter = Sorter { options, mode: Mode::Name };
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &options.partition_comment };
 
+    let has_disabled = items.iter().any(|item| item.disabled);
+
     partitions
         .iter()
         .flat_map(|partition| {
             let ordered = sorter.sort_by_groups(&items, partition, false, |_, _| false);
-            let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-            report.run(partition, &ordered, &excluding)
+            if has_disabled {
+                let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
+
+                report.run(partition, &ordered, &excluding, want_fix, want_message)
+            } else {
+                report.run(partition, &ordered, &ordered, want_fix, want_message)
+            }
         })
         .collect()
 }

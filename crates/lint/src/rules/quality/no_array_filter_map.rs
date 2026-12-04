@@ -7,7 +7,7 @@
 //! receivers, so iterator helpers (`.values().filter().map()`), custom
 //! `filter`/`map` objects and unannotated parameters pass. No options.
 
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 
 use super::super::anti_slop::shared::array_method::{self, Bare};
@@ -20,6 +20,10 @@ pub struct NoArrayFilterMap;
 impl Rule for NoArrayFilterMap {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::CallExpression])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

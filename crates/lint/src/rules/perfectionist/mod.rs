@@ -5,7 +5,6 @@
 use std::rc::Rc;
 
 use oxc_ast::ast::{Expression, PropertyKey};
-use oxc_semantic::{AstNodes, NodeId};
 use oxc_span::Span;
 use rustc_hash::FxHashSet;
 use serde_json::Value;
@@ -153,25 +152,6 @@ fn size(src: Src<'_>, span: Span) -> u32 {
     span.size() - u32::from(text.ends_with(',') || text.ends_with(';'))
 }
 
-/// Every node below `root`; ids are pre-order, so they follow it.
-fn subtree(nodes: &AstNodes<'_>, root: NodeId) -> Vec<NodeId> {
-    let mut inside = FxHashSet::from_iter([root]);
-    let mut found = Vec::new();
-
-    for index in root.index() + 1..nodes.len() {
-        let id = NodeId::new(index);
-
-        if !inside.contains(&nodes.parent_id(id)) {
-            break;
-        }
-
-        inside.insert(id);
-        found.push(id);
-    }
-
-    found
-}
-
 /// `String(literal.value)` for what ESTree calls a `Literal`.
 fn literal(expression: &Expression<'_>) -> Option<String> {
     Some(match expression {
@@ -201,6 +181,6 @@ fn key_name(key: &PropertyKey<'_>) -> Option<String> {
 
 fn emit(ctx: &mut Context<'_, '_>, problems: Vec<Problem>) {
     for problem in problems {
-        ctx.report_with_fix(problem.span, problem.message, problem.fix);
+        ctx.report_with_shared_fix(problem.span, problem.message, problem.fix);
     }
 }

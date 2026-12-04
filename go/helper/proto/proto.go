@@ -42,6 +42,14 @@ type Steps struct {
 	PackageStutter bool
 	// Lint sets the go/* nesting and line-length checks.
 	Lint Limits
+	// CheckMode asks the helper to report whether formatting would change the
+	// file without sending Output bytes back, and to score/lint against the
+	// input text when formatting would change it.
+	CheckMode bool
+	// ReadFromDisk asks the helper to read Source from Abs directly on its
+	// worker goroutines and detect generated files instead of receiving Source
+	// over the pipe.
+	ReadFromDisk bool
 }
 
 // Limits sets the report-only go/* checks run on the final text. A zero limit
@@ -88,6 +96,8 @@ type Reply struct {
 	Violations []Violation
 	Complexity []Score
 	Lint       []Violation
+	Changed    bool
+	Generated  bool
 }
 
 type encoder struct {
@@ -103,7 +113,7 @@ type decoder struct {
 
 // Version is the protocol version exchanged in the Hello handshake. Bump it on
 // any change to the frame or payload layout.
-const Version uint32 = 3
+const Version uint32 = 4
 
 // MaxFrame caps the length field of a frame, so a corrupt length cannot make
 // either side allocate without bound.
@@ -217,6 +227,8 @@ func EncodeRequest(req Request) []byte {
 	e.u32(req.Steps.Lint.MaxNestedFuncs)
 	e.u32(req.Steps.Lint.MaxLineLength)
 	e.u32(req.Steps.Lint.TabWidth)
+	e.boolean(req.Steps.CheckMode)
+	e.boolean(req.Steps.ReadFromDisk)
 
 	return e.buf
 }
@@ -246,6 +258,8 @@ func DecodeRequest(payload []byte) (Request, error) {
 			MaxLineLength:  d.u32(),
 			TabWidth:       d.u32(),
 		},
+		CheckMode:    d.boolean(),
+		ReadFromDisk: d.boolean(),
 	}
 
 	return req, d.finish("process request")
@@ -253,8 +267,48 @@ func DecodeRequest(payload []byte) (Request, error) {
 
 // EncodeReply encodes a Reply payload.
 func EncodeReply(reply Reply) []byte {
-	var e encoder
+	e := encoder{buf: make([]byte, 0, replyPayloadSize(reply))}
+	e.writeReply(reply)
 
+	return e.buf
+}
+
+// EncodeReplyFrame encodes a complete Reply frame (length prefix, header, and
+// payload) into one pre-sized buffer.
+func EncodeReplyFrame(id uint32, reply Reply) []byte {
+	payloadLen := replyPayloadSize(reply)
+	e := encoder{buf: make([]byte, 0, 4+headerLen+payloadLen)}
+	e.buf = binary.LittleEndian.AppendUint32(e.buf, uint32(headerLen+payloadLen))
+	e.buf = append(e.buf, byte(KindReply))
+	e.buf = binary.LittleEndian.AppendUint32(e.buf, id)
+	e.writeReply(reply)
+
+	return e.buf
+}
+
+func replyPayloadSize(reply Reply) int {
+	n := 4 + len(reply.Error) + 4 + len(reply.Output) + 4 + 4 + 4 + 4 + 2
+
+	for _, name := range reply.Applied {
+		n += 4 + len(name)
+	}
+
+	for _, v := range reply.Violations {
+		n += 4 + len(v.Rule) + 4 + 4 + 4 + len(v.Message)
+	}
+
+	for _, s := range reply.Complexity {
+		n += 4 + len(s.Key) + 4 + len(s.Name) + 12
+	}
+
+	for _, v := range reply.Lint {
+		n += 4 + len(v.Rule) + 4 + 4 + 4 + len(v.Message)
+	}
+
+	return n
+}
+
+func (e *encoder) writeReply(reply Reply) {
 	e.str(reply.Error)
 	e.bytes(reply.Output)
 	e.count(len(reply.Applied))
@@ -291,7 +345,8 @@ func EncodeReply(reply Reply) []byte {
 		e.str(v.Message)
 	}
 
-	return e.buf
+	e.boolean(reply.Changed)
+	e.boolean(reply.Generated)
 }
 
 // DecodeReply decodes a Reply payload.
@@ -330,6 +385,9 @@ func DecodeReply(payload []byte) (Reply, error) {
 			Message: d.str(),
 		})
 	}
+
+	reply.Changed = d.boolean()
+	reply.Generated = d.boolean()
 
 	return reply, d.finish("reply")
 }

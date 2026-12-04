@@ -70,6 +70,8 @@ const NAMING_OFF: Steps = Steps {
     max_local_words: 0,
     package_stutter: false,
     lint: Limits::OFF,
+    check_mode: false,
+    read_from_disk: false,
 };
 
 #[test]

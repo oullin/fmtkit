@@ -31,7 +31,7 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 /// How much of the helper's stderr a crash message quotes.
 const STDERR_TAIL: usize = 4 << 10;
 
-const PIPE_BUFFER: usize = 64 << 10;
+const PIPE_BUFFER: usize = 256 << 10;
 
 type Answer = Result<Reply, GoError>;
 
@@ -70,7 +70,25 @@ struct State {
 
 struct Pending {
     rel: String,
-    answer: Sender<Answer>,
+    sink: Sink,
+}
+
+enum Sink {
+    One(Sender<Answer>),
+    Batch(usize, Sender<(usize, Answer)>),
+}
+
+impl Sink {
+    fn send(self, answer: Answer) {
+        match self {
+            Self::One(tx) => {
+                let _ = tx.send(answer);
+            }
+            Self::Batch(index, tx) => {
+                let _ = tx.send((index, answer));
+            }
+        }
+    }
 }
 
 /// Why the helper can take no more requests.
@@ -203,7 +221,7 @@ impl Helper {
 
             let id = state.allocate_id();
 
-            state.pending.insert(id, Pending { rel: request.rel.clone(), answer });
+            state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::One(answer) });
 
             id
         };
@@ -219,6 +237,82 @@ impl Helper {
         }
 
         Ok(Ticket { answer: ticket })
+    }
+
+    /// Queue many small requests (e.g. `read_from_disk` requests) in batched
+    /// chunks with one completion channel instead of one channel and mutex
+    /// acquisition per file. Returns a receiver delivering `(index, reply)` as
+    /// replies arrive.
+    pub fn submit_batch(&self, requests: Vec<Request>) -> Result<Receiver<(usize, Answer)>, GoError> {
+        const CHUNK_BYTES: usize = 64 << 10;
+
+        let count = requests.len();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(count.max(1));
+
+        if count == 0 {
+            return Ok(done_rx);
+        }
+
+        let mut ids = Vec::with_capacity(count);
+
+        {
+            let mut state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+
+            state.pending.reserve(count);
+
+            for (index, request) in requests.iter().enumerate() {
+                let id = state.allocate_id();
+
+                state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::Batch(index, done_tx.clone()) });
+                ids.push(id);
+            }
+        }
+
+        let mut buf = Vec::with_capacity(CHUNK_BYTES);
+
+        for (id, request) in ids.into_iter().zip(requests) {
+            proto::encode(&Frame { id, message: Message::Process(request) }, &mut buf);
+
+            if buf.len() >= CHUNK_BYTES {
+                let chunk = std::mem::replace(&mut buf, Vec::with_capacity(CHUNK_BYTES));
+
+                if let Some(outbox) = &self.outbox {
+                    let _ = outbox.send(chunk);
+                }
+            }
+        }
+
+        if !buf.is_empty()
+            && let Some(outbox) = &self.outbox
+        {
+            let _ = outbox.send(buf);
+        }
+
+        Ok(done_rx)
+    }
+
+    /// Start streaming small requests (e.g. `read_from_disk` requests) to the
+    /// helper as they are discovered, flushing in small chunks so workers begin
+    /// immediately without waiting for the full file list.
+    pub fn start_stream(&self) -> Result<(StreamSender, StreamReceiver), GoError> {
+        {
+            let state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+        }
+
+        let (done_tx, done_rx) = crossbeam_channel::unbounded();
+
+        Ok((
+            StreamSender { shared: Arc::clone(&self.shared), outbox: self.outbox.clone(), done_tx, buf: Vec::with_capacity(16 << 10), queued: 0, sent: 0 },
+            StreamReceiver { rx: done_rx },
+        ))
     }
 
     /// Ask the helper to exit and wait for it. Requests already submitted are
@@ -293,6 +387,84 @@ impl Drop for Helper {
     }
 }
 
+/// Feeds requests into an active [`Helper`] stream, flushing in chunks.
+pub struct StreamSender {
+    shared: Arc<Shared>,
+    outbox: Option<Sender<Vec<u8>>>,
+    done_tx: Sender<(usize, Answer)>,
+    buf: Vec<u8>,
+    queued: usize,
+    sent: usize,
+}
+
+impl StreamSender {
+    const CHUNK_BYTES: usize = 32 << 10;
+    const CHUNK_FILES: usize = 32;
+
+    /// Queue one request and return its zero-based stream index.
+    pub fn push(&mut self, request: Request) -> Result<usize, GoError> {
+        let index = self.sent;
+        let id = {
+            let mut state = lock(&self.shared.state);
+
+            if let Some(failure) = &state.failure {
+                return Err(failure.error());
+            }
+
+            let id = state.allocate_id();
+
+            state.pending.insert(id, Pending { rel: request.rel.clone(), sink: Sink::Batch(index, self.done_tx.clone()) });
+
+            id
+        };
+
+        proto::encode(&Frame { id, message: Message::Process(request) }, &mut self.buf);
+        self.sent += 1;
+        self.queued += 1;
+
+        if self.buf.len() >= Self::CHUNK_BYTES || self.queued >= Self::CHUNK_FILES {
+            self.flush();
+        }
+
+        Ok(index)
+    }
+
+    /// Flush any buffered requests and return the total number sent.
+    pub fn finish(mut self) -> usize {
+        self.flush();
+
+        self.sent
+    }
+
+    fn flush(&mut self) {
+        if self.buf.is_empty() {
+            return;
+        }
+
+        let chunk = std::mem::replace(&mut self.buf, Vec::with_capacity(Self::CHUNK_BYTES));
+
+        self.queued = 0;
+
+        if let Some(outbox) = &self.outbox {
+            let _ = outbox.send(chunk);
+        }
+    }
+}
+
+/// Receives `(index, reply)` completions from [`Helper::start_stream`].
+pub struct StreamReceiver {
+    rx: Receiver<(usize, Answer)>,
+}
+
+impl StreamReceiver {
+    /// Block until the next streamed reply arrives.
+    pub fn recv(&self) -> Result<(usize, Reply), GoError> {
+        let (index, answer) = self.rx.recv().map_err(|_| GoError::Crashed("the helper client went away".into()))?;
+
+        Ok((index, answer?))
+    }
+}
+
 impl Ticket {
     /// Block until the helper answers this request or fails.
     pub fn wait(self) -> Result<Reply, GoError> {
@@ -306,6 +478,46 @@ impl Ticket {
 /// `-ldflags "-X main.version=..."`), or a debug build of fmtkit (`dev_build`).
 pub fn compatible(hello: &Hello, dev_build: bool) -> bool {
     hello.proto == PROTOCOL_VERSION && (hello.version == VERSION || hello.version == DEV_VERSION || dev_build)
+}
+
+/// Locate `explicit` (or the default helper) and verify its `--version` banner
+/// matches this release without starting the framing loop. Used when every Go
+/// file in a run settles natively so missing or mismatched helpers still fail
+/// with [`GoError::NotFound`] or [`GoError::Version`].
+pub fn verify_helper(explicit: Option<&Path>) -> Result<(), GoError> {
+    let path = locate::helper(explicit)?;
+    let output =
+        Command::new(&path).arg("--version").stdin(Stdio::null()).output().map_err(|e| GoError::Spawn(format!("cannot start {}: {e}", path.display())))?;
+
+    if !output.status.success() {
+        return Err(GoError::Spawn(format!("{} --version exited with {}", path.display(), output.status)));
+    }
+
+    let text = String::from_utf8_lossy(&output.stdout);
+    let hello =
+        parse_version_banner(&text).ok_or_else(|| GoError::Protocol(format!("unexpected --version output from {}: {}", path.display(), text.trim())))?;
+
+    check_compatible(&hello, cfg!(debug_assertions))
+}
+
+fn check_compatible(hello: &Hello, dev_build: bool) -> Result<(), GoError> {
+    if compatible(hello, dev_build) {
+        return Ok(());
+    }
+
+    Err(GoError::Version {
+        found: format!("{} (fmtkit-go-helper {})", hello.proto, hello.version),
+        expected: format!("{PROTOCOL_VERSION} (fmtkit-go-helper {VERSION})"),
+        version: VERSION.into(),
+    })
+}
+
+fn parse_version_banner(text: &str) -> Option<Hello> {
+    let rest = text.trim().strip_prefix("fmtkit-go-helper ")?;
+    let (version, proto_part) = rest.split_once(" (protocol ")?;
+    let proto: u32 = proto_part.strip_suffix(')')?.parse().ok()?;
+
+    Some(Hello { proto, version: version.to_owned() })
 }
 
 impl State {
@@ -335,7 +547,7 @@ impl Shared {
         };
 
         for pending in pending {
-            let _ = pending.answer.send(Err(failure.error()));
+            pending.sink.send(Err(failure.error()));
         }
     }
 
@@ -344,13 +556,36 @@ impl Shared {
             return Err(Failure::Protocol(format!("reply for unknown request id {id}")));
         };
 
-        let _ = pending.answer.send(Ok(into_reply(&pending.rel, reply)));
+        pending.sink.send(Ok(into_reply(&pending.rel, reply)));
 
         Ok(())
     }
 
     fn kill(&self) {
         let _ = lock(&self.child).kill();
+    }
+
+    /// If the helper has already exited with a non-zero status or signal,
+    /// describe it; otherwise return `None` without killing it.
+    fn crashed_message(&self, stderr_done: &Receiver<()>) -> Option<String> {
+        let mut status = None;
+
+        for _ in 0..25 {
+            match lock(&self.child).try_wait() {
+                Ok(Some(exited)) => {
+                    status = Some(exited);
+
+                    break;
+                }
+                Ok(None) => thread::sleep(Duration::from_millis(10)),
+                Err(_) => return None,
+            }
+        }
+
+        let status = status.filter(|exited| !exited.success())?;
+        let _ = stderr_done.recv_timeout(Duration::from_millis(500));
+
+        Some(with_stderr(&format!("exited with {status}"), self))
     }
 
     /// Describe how the helper ended: wait briefly for it to exit by itself,
@@ -399,6 +634,8 @@ fn into_reply(rel: &str, wire: WireReply) -> Reply {
         complexity: wire.complexity,
         lint: diagnostics(wire.lint),
         error: (!wire.error.is_empty()).then_some(wire.error),
+        changed: wire.changed,
+        generated: wire.generated,
     }
 }
 
@@ -463,6 +700,16 @@ fn serve_replies(reader: &mut impl Read, shared: &Shared, stderr_done: &Receiver
 /// Classify the end of the reply stream.
 fn ended(result: Result<(), ReadError>, shared: &Shared, stderr_done: &Receiver<()>) -> Failure {
     match result {
+        Err(ReadError::Malformed(e)) if e.is_truncated() => {
+            if shared.closing.load(Ordering::SeqCst) {
+                return Failure::Closed;
+            }
+
+            match shared.crashed_message(stderr_done) {
+                Some(message) => Failure::Crashed(message),
+                None => Failure::Protocol(e.to_string()),
+            }
+        }
         Err(ReadError::Malformed(e)) => Failure::Protocol(e.to_string()),
         _ if shared.closing.load(Ordering::SeqCst) => Failure::Closed,
         Ok(()) => Failure::Crashed(shared.exit_message(stderr_done)),
@@ -549,7 +796,7 @@ mod tests {
 
         let (answer, _ticket) = crossbeam_channel::bounded(1);
 
-        state.pending.insert(1, super::Pending { rel: String::new(), answer });
+        state.pending.insert(1, super::Pending { rel: String::new(), sink: super::Sink::One(answer) });
 
         assert_eq!(state.allocate_id(), 2);
     }
@@ -588,5 +835,16 @@ mod tests {
         assert!(matches!(Failure::Crashed("x".into()).error(), crate::GoError::Crashed(m) if m == "x"));
         assert!(matches!(Failure::Protocol("y".into()).error(), crate::GoError::Protocol(m) if m == "y"));
         assert!(matches!(Failure::Closed.error(), crate::GoError::Crashed(_)));
+    }
+
+    #[test]
+    fn parses_and_checks_helper_version_banner() {
+        let parsed = super::parse_version_banner("fmtkit-go-helper 0.0.0-smoke (protocol 1)\n").expect("banner");
+
+        assert_eq!(parsed.version, "0.0.0-smoke");
+        assert_eq!(parsed.proto, 1);
+        assert!(super::parse_version_banner("garbage").is_none());
+        assert!(matches!(super::check_compatible(&parsed, false), Err(crate::GoError::Version { .. })));
+        assert!(super::check_compatible(&Hello { proto: PROTOCOL_VERSION, version: VERSION.into() }, false).is_ok());
     }
 }

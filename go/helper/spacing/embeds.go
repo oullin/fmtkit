@@ -36,11 +36,15 @@ func attachEmbedDirectiveDocs(file *ast.File) {
 // analyze reports every go:embed directive separated from the var declaration it
 // annotates, labelling the returned violations with filename.
 func (e *embedDirectiveRepairer) analyze(filename string) []Violation {
+	if !e.ctx.hasEmbed {
+		return nil
+	}
+
 	var violations []Violation
 
 	for decl, group := range embedDirectiveMatches(e.ctx.file) {
-		commentEndLine := e.ctx.fset.Position(group.End()).Line
-		declLine := e.ctx.fset.Position(decl.Pos()).Line
+		commentEndLine := e.ctx.tokFile.Line(group.End())
+		declLine := e.ctx.tokFile.Line(decl.Pos())
 
 		if declLine == commentEndLine+1 {
 			continue
@@ -69,7 +73,7 @@ func (e *embedDirectiveRepairer) analyze(filename string) []Violation {
 // on the transformed bytes.
 func (e *embedDirectiveRepairer) repair(filename string, src []byte) ([]byte, error) {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filename, src, parser.ParseComments)
+	file, err := parser.ParseFile(fset, filename, src, parseMode)
 
 	if err != nil {
 		return nil, err

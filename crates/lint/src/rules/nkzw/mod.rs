@@ -1,9 +1,9 @@
 //! `@nkzw/eslint-plugin` 2.0.0: `ensure-relay-types`, `no-instanceof` and
 //! `require-use-effect-arguments`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{BinaryOperator, CallExpression, Expression, ImportDeclarationSpecifier, MemberExpression, ModuleExportName, Statement};
-use oxc_semantic::AstNode;
+use oxc_ast::{AstKind, AstType};
+use oxc_semantic::{AstNode, Semantic};
 
 use super::{Context, Factory, Rule};
 
@@ -18,27 +18,71 @@ fn no_options(options: &[serde_json::Value], rule: impl Rule + 'static) -> Resul
     if options.is_empty() { Ok(Box::new(rule)) } else { Err("takes no options".into()) }
 }
 
-/// Local names bound by the `import` declarations that come before `before`,
-/// as ESLint sees them while walking the file in order.
-fn imported_names<'a>(
-    ctx: &Context<'_, 'a>,
-    before: u32,
-    module: &str,
-    mut name: impl FnMut(&ImportDeclarationSpecifier<'a>) -> Option<String>,
-) -> Vec<String> {
-    let program = ctx.semantic.nodes().program();
-    let mut names = Vec::new();
+/// Cached imports of `"react-relay/hooks.js"` (`useMutation` / `usePaginationFragment`),
+/// storing `(decl_start, local_name)` in source order.
+struct RelayImports(Vec<(u32, String)>);
 
-    for statement in &program.body {
-        if let Statement::ImportDeclaration(decl) = statement
-            && decl.span.start < before
-            && decl.source.value == module
-        {
-            names.extend(decl.specifiers.iter().flatten().filter_map(&mut name));
+impl RelayImports {
+    fn from_semantic(semantic: &Semantic<'_>) -> Self {
+        let mut names = Vec::new();
+
+        if !semantic.source_text().contains("react-relay/hooks.js") && !semantic.source_text().contains('\\') {
+            return Self(names);
         }
-    }
 
-    names
+        for statement in &semantic.nodes().program().body {
+            if let Statement::ImportDeclaration(decl) = statement
+                && decl.source.value == "react-relay/hooks.js"
+            {
+                for specifier in decl.specifiers.iter().flatten() {
+                    if let Some((imported, local)) = imported_identifier(specifier)
+                        && matches!(imported, "useMutation" | "usePaginationFragment")
+                    {
+                        names.push((decl.span.start, local.to_owned()));
+                    }
+                }
+            }
+        }
+
+        Self(names)
+    }
+}
+
+/// Cached imports of `"react"` (`useEffect` named or default import), storing
+/// `(decl_start, call_name)` in source order.
+struct ReactEffectImports(Vec<(u32, String)>);
+
+impl ReactEffectImports {
+    fn from_semantic(semantic: &Semantic<'_>) -> Self {
+        let mut names = Vec::new();
+
+        if !semantic.source_text().contains("react") && !semantic.source_text().contains('\\') {
+            return Self(names);
+        }
+
+        for statement in &semantic.nodes().program().body {
+            if let Statement::ImportDeclaration(decl) = statement
+                && decl.source.value == "react"
+            {
+                for specifier in decl.specifiers.iter().flatten() {
+                    match specifier {
+                        ImportDeclarationSpecifier::ImportDefaultSpecifier(default) => {
+                            names.push((decl.span.start, format!("{}.useEffect", default.local.name)));
+                        }
+                        specifier => {
+                            if let Some((imported, local)) = imported_identifier(specifier)
+                                && imported == "useEffect"
+                            {
+                                names.push((decl.span.start, local.to_owned()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        Self(names)
+    }
 }
 
 /// The imported name of `{ imported as local }`, when it is an identifier.
@@ -73,21 +117,26 @@ impl Rule for EnsureRelayTypes {
         Self::NAME
     }
 
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::CallExpression])
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let AstKind::CallExpression(call) = node.kind() else { return };
-        let Some(name) = callee_identifier(call) else { return };
 
         if call.type_arguments.is_some() {
             return;
         }
 
-        let tracked = imported_names(ctx, call.span.start, "react-relay/hooks.js", |specifier| {
-            imported_identifier(specifier)
-                .filter(|(imported, _)| matches!(*imported, "useMutation" | "usePaginationFragment"))
-                .map(|(_, local)| local.to_owned())
-        });
+        let tracked = ctx.shared(RelayImports::from_semantic);
 
-        if tracked.iter().any(|local| local == name) {
+        if tracked.0.is_empty() {
+            return;
+        }
+
+        let Some(name) = callee_identifier(call) else { return };
+
+        if tracked.0.iter().any(|(start, local)| *start < call.span.start && local == name) {
             ctx.report(call.span, format!("`{name}` calls must have type parameters."));
         }
     }
@@ -103,6 +152,10 @@ impl NoInstanceof {
 impl Rule for NoInstanceof {
     fn name(&self) -> &'static str {
         Self::NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::BinaryExpression])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
@@ -134,10 +187,20 @@ impl Rule for RequireUseEffectArguments {
         Self::NAME
     }
 
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::CallExpression])
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let AstKind::CallExpression(call) = node.kind() else { return };
 
         if call.arguments.len() >= 2 {
+            return;
+        }
+
+        let tracked = ctx.shared(ReactEffectImports::from_semantic);
+
+        if tracked.0.is_empty() {
             return;
         }
 
@@ -158,12 +221,7 @@ impl Rule for RequireUseEffectArguments {
             },
         };
 
-        let tracked = imported_names(ctx, call.span.start, "react", |specifier| match specifier {
-            ImportDeclarationSpecifier::ImportDefaultSpecifier(default) => Some(format!("{}.useEffect", default.local.name)),
-            specifier => imported_identifier(specifier).filter(|(imported, _)| *imported == "useEffect").map(|(_, local)| local.to_owned()),
-        });
-
-        if tracked.contains(&name) {
+        if tracked.0.iter().any(|(start, local)| *start < call.span.start && *local == name) {
             ctx.report(call.span, format!("{name} must be called with a second argument (dependency array)."));
         }
     }

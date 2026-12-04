@@ -11,7 +11,7 @@ use crate::syntax::{indent_unit, line_indent};
 /// Wrap each unbraced loop, `with`, and `if` body; an `else if` link stays.
 /// Nested candidates are dropped here and picked up on the next run.
 pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
-    let mut collector = Bodies { text, unit: indent_unit(text), edits: EditSet::new() };
+    let mut collector = Bodies { text, unit: None, edits: EditSet::new() };
 
     collector.visit_program(program);
 
@@ -24,7 +24,7 @@ pub(crate) fn edits<'a>(text: &'a str, program: &'a Program<'a>) -> EditSet {
 
 struct Bodies<'t> {
     text: &'t str,
-    unit: &'t str,
+    unit: Option<&'t str>,
     edits: EditSet,
 }
 
@@ -34,11 +34,12 @@ impl Bodies<'_> {
             return;
         }
 
+        let unit = *self.unit.get_or_insert_with(|| indent_unit(self.text));
         let span = body.span();
         let indent = line_indent(self.text, owner_start);
         let source = &self.text[span.start as usize..span.end as usize];
 
-        self.edits.push(Edit::new(span.start, span.end, format!("{{\n{indent}{}{source}\n{indent}}}", self.unit)));
+        self.edits.push(Edit::new(span.start, span.end, format!("{{\n{indent}{unit}{source}\n{indent}}}")));
     }
 }
 

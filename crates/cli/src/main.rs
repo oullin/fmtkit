@@ -199,7 +199,14 @@ fn run(mode: Mode, args: RunArgs) -> ExitCode {
     }
 
     let progress = if call.interactive { Progress::new(progress_bar()) } else { Progress::default() };
-    let report = match prepare(&call).and_then(|(config, options)| fmtkit_engine::run(&config, &options, &progress).map_err(Failure::from)) {
+    let mut session = Session::default();
+    let report = match prepare(&call).and_then(|(config, options)| {
+        let report = session.run(&config, &options, &progress);
+
+        session.persist();
+
+        report.map_err(Failure::from)
+    }) {
         Ok(report) => report,
         Err(Failure(code, message)) => return fail(code, &message),
     };
@@ -210,8 +217,8 @@ fn run(mode: Mode, args: RunArgs) -> ExitCode {
         code
     });
 
-    // The process exits next; freeing every finding first only delays it.
-    std::mem::forget(report);
+    // The process exits next; freeing every finding and session store first only delays it.
+    std::mem::forget((report, session));
 
     ExitCode::from(code)
 }

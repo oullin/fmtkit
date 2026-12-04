@@ -1,6 +1,6 @@
 //! `quality/no-reflect-get`: no `Reflect.get`; use typed property access or parse dynamic input into a domain type.
 
-use oxc_ast::AstKind;
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 
 use super::super::anti_slop::shared::is_global_member;
@@ -13,6 +13,10 @@ pub struct NoReflectGet;
 impl Rule for NoReflectGet {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::CallExpression])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

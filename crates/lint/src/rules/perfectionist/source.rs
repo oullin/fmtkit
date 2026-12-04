@@ -14,6 +14,15 @@ pub struct Comment {
     pub block: bool,
 }
 
+/// One parsed `eslint-disable*` / `eslint-enable` directive in the file.
+#[derive(Debug)]
+struct ParsedDirective {
+    kind: Directive,
+    start_line: u32,
+    end_line: u32,
+    rules: Option<Vec<String>>,
+}
+
 /// Per-file line and comment index, shared by every perfectionist rule.
 #[derive(Debug, Default)]
 pub struct Index {
@@ -24,6 +33,7 @@ pub struct Index {
     comments: Vec<Comment>,
     by_start: FxHashMap<u32, usize>,
     by_end: FxHashMap<u32, usize>,
+    directives: Vec<ParsedDirective>,
 }
 
 impl Index {
@@ -70,8 +80,24 @@ impl Index {
             .collect();
         let by_start = comments.iter().enumerate().map(|(i, c)| (c.span.start, i)).collect();
         let by_end = comments.iter().enumerate().map(|(i, c)| (c.span.end, i)).collect();
+        let mut index = Self { starts, ends, comments, by_start, by_end, directives: Vec::new() };
+        let mut directives = Vec::new();
 
-        Self { starts, ends, comments, by_start, by_end }
+        for comment in &index.comments {
+            let value = text.get(comment.value.start as usize..comment.value.end as usize).unwrap_or_default();
+
+            if let Some((kind, rules)) = directive(value) {
+                directives.push(ParsedDirective {
+                    kind,
+                    start_line: index.line(comment.span.start),
+                    end_line: index.line(comment.span.end),
+                    rules: rules.map(|rules| rules.into_iter().map(str::to_owned).collect()),
+                });
+            }
+        }
+
+        index.directives = directives;
+        index
     }
 
     /// The 1-based line holding `offset`.
@@ -79,10 +105,6 @@ impl Index {
         let index = self.starts.partition_point(|&start| start <= offset);
 
         u32::try_from(index).unwrap_or(u32::MAX)
-    }
-
-    pub fn comments(&self) -> &[Comment] {
-        &self.comments
     }
 }
 
@@ -243,6 +265,10 @@ pub fn directive(value: &str) -> Option<(Directive, Option<Vec<&str>>)> {
         ("eslint-disable-next-line", Directive::DisableNextLine),
     ];
 
+    if !value.trim_start_matches(is_js_space).starts_with("eslint-") {
+        return None;
+    }
+
     let part = js_trim(&value[..justification(value).unwrap_or(value.len())]);
 
     for (name, directive) in DIRECTIVES {
@@ -284,28 +310,31 @@ fn justification(value: &str) -> Option<usize> {
 /// Perfectionist's `getEslintDisabledLines` for `rule`.
 pub fn disabled_lines(src: Src<'_>, rule: &str) -> FxHashSet<u32> {
     let mut lines = FxHashSet::default();
+
+    if src.index.directives.is_empty() {
+        return lines;
+    }
+
     let mut disabled_since: Option<u32> = None;
 
-    for comment in src.index.comments() {
-        let Some((kind, rules)) = directive(src.comment_value(comment)) else { continue };
-
-        if rules.is_some_and(|rules| !rules.contains(&rule)) {
+    for dir in &src.index.directives {
+        if dir.rules.as_ref().is_some_and(|rules| !rules.iter().any(|name| name == rule)) {
             continue;
         }
 
-        match kind {
+        match dir.kind {
             Directive::DisableNextLine => {
-                lines.insert(src.line(comment.span.end) + 1);
+                lines.insert(dir.end_line + 1);
             }
             Directive::DisableLine => {
-                lines.insert(src.line(comment.span.start));
+                lines.insert(dir.start_line);
             }
             Directive::Disable => {
-                disabled_since.get_or_insert(src.line(comment.span.start));
+                disabled_since.get_or_insert(dir.start_line);
             }
             Directive::Enable => {
                 if let Some(since) = disabled_since.take().filter(|&since| since != 0) {
-                    lines.extend(since + 1..=src.line(comment.span.start));
+                    lines.extend(since + 1..=dir.start_line);
                 }
             }
         }

@@ -1,7 +1,6 @@
 package spacing
 
 import (
-	"bytes"
 	"fmt"
 	"go/ast"
 	"go/token"
@@ -23,55 +22,59 @@ type blankLineInserter struct {
 // newBlankLineInserter returns an inserter bound to the shared parse state.
 func newBlankLineInserter(ctx *fileContext) *blankLineInserter {
 	return &blankLineInserter{
-		ctx:        ctx,
-		insertions: map[int]struct{}{},
+		ctx: ctx,
 	}
 }
 
-// analyze walks the file's statement lists and top-level declarations, recording
-// a violation and an insertion offset for every missing blank line. filename
-// labels the returned violations.
-func (b *blankLineInserter) analyze(filename string) []Violation {
-	fset := b.ctx.fset
+func (b *blankLineInserter) addInsertion(offset int) {
+	if b.insertions == nil {
+		b.insertions = make(map[int]struct{}, 8)
+	}
 
-	var violations []Violation
+	b.insertions[offset] = struct{}{}
+}
 
-	b.inspectStmtLists(func(list []ast.Stmt) {
-		for i := range len(list) - 1 {
-			current := list[i]
-			next := list[i+1]
-			endLine := fset.Position(current.End()).Line
-			nextLine := fset.Position(next.Pos()).Line
+func (b *blankLineInserter) analyzeStmtList(filename string, list []ast.Stmt, violations *[]Violation) {
+	tf := b.ctx.tokFile
 
-			if currentLine, ok := b.setupSpacingLine(list, i, current, next); ok {
-				violations = append(violations, Violation{
+	for i := range len(list) - 1 {
+		current := list[i]
+		next := list[i+1]
+		endLine := tf.Line(current.End())
+		nextLine := tf.Line(next.Pos())
+
+		if currentLine, ok := b.setupSpacingLine(list, i, current, next); ok {
+			*violations = append(*violations, Violation{
+				Rule:    "spacing",
+				File:    filename,
+				Line:    currentLine,
+				Message: "missing blank line before selector call setup",
+			})
+
+			b.addInsertion(b.ctx.lineStartOffset(currentLine))
+		}
+
+		if endLine == nextLine {
+			continue
+		}
+
+		if message, ok := b.statementGapRule(current, next); ok {
+			if nextLine < endLine+2 {
+				*violations = append(*violations, Violation{
 					Rule:    "spacing",
 					File:    filename,
-					Line:    currentLine,
-					Message: "missing blank line before selector call setup",
+					Line:    nextLine,
+					Message: message,
 				})
 
-				b.insertions[b.ctx.lineStartOffset(currentLine)] = struct{}{}
-			}
-
-			if endLine == nextLine {
-				continue
-			}
-
-			if message, ok := b.statementGapRule(current, next); ok {
-				if nextLine < endLine+2 {
-					violations = append(violations, Violation{
-						Rule:    "spacing",
-						File:    filename,
-						Line:    nextLine,
-						Message: message,
-					})
-
-					b.insertions[b.ctx.lineStartOffset(nextLine)] = struct{}{}
-				}
+				b.addInsertion(b.ctx.lineStartOffset(nextLine))
 			}
 		}
-	})
+	}
+}
+
+func (b *blankLineInserter) analyzeDecls(filename string, violations *[]Violation) {
+	tf := b.ctx.tokFile
 
 	for i := range len(b.ctx.file.Decls) - 1 {
 		current := b.ctx.file.Decls[i]
@@ -81,29 +84,31 @@ func (b *blankLineInserter) analyze(filename string) []Violation {
 			continue
 		}
 
-		endLine := fset.Position(current.End()).Line
-		nextLine := fset.Position(next.Pos()).Line
+		endLine := tf.Line(current.End())
+		nextLine := tf.Line(next.Pos())
 
 		if nextLine >= endLine+2 {
 			continue
 		}
 
-		violations = append(violations, Violation{
+		*violations = append(*violations, Violation{
 			Rule:    "spacing",
 			File:    filename,
 			Line:    nextLine,
 			Message: "missing blank line around type definition",
 		})
 
-		b.insertions[b.ctx.lineStartOffset(nextLine)] = struct{}{}
+		b.addInsertion(b.ctx.lineStartOffset(nextLine))
 	}
-
-	return violations
 }
 
 // edits returns the recorded blank-line insertions as text edits keyed by byte
 // offset in the original source.
 func (b *blankLineInserter) edits() map[int]string {
+	if len(b.insertions) == 0 {
+		return nil
+	}
+
 	edits := make(map[int]string, len(b.insertions))
 
 	for offset := range b.insertions {
@@ -111,23 +116,6 @@ func (b *blankLineInserter) edits() map[int]string {
 	}
 
 	return edits
-}
-
-// inspectStmtLists visits every statement list in the file: block bodies, case
-// clause bodies, and communication clause bodies.
-func (b *blankLineInserter) inspectStmtLists(visit func([]ast.Stmt)) {
-	ast.Inspect(b.ctx.file, func(node ast.Node) bool {
-		switch typed := node.(type) {
-		case *ast.BlockStmt:
-			visit(typed.List)
-		case *ast.CaseClause:
-			visit(typed.Body)
-		case *ast.CommClause:
-			visit(typed.Body)
-		}
-
-		return true
-	})
 }
 
 // setupSpacingLine reports the line that needs a leading blank line when the
@@ -150,8 +138,8 @@ func (b *blankLineInserter) setupSpacingLine(list []ast.Stmt, index int, current
 		return 0, false
 	}
 
-	currentLine := b.ctx.fset.Position(current.Pos()).Line
-	prevEndLine := b.ctx.fset.Position(list[index-1].End()).Line
+	currentLine := b.ctx.tokFile.Line(current.Pos())
+	prevEndLine := b.ctx.tokFile.Line(list[index-1].End())
 
 	if currentLine >= prevEndLine+2 {
 		return 0, false
@@ -186,7 +174,7 @@ func (b *blankLineInserter) requiresTrailingBlankLine(current ast.Stmt, next ast
 		return "t.Helper call", true
 	}
 
-	if isAnonymousFuncAssignmentStmt(current, b.ctx.fset) {
+	if isAnonymousFuncAssignmentStmt(current, b.ctx.tokFile) {
 		return "anonymous function assignment", true
 	}
 
@@ -340,8 +328,7 @@ func statementLabel(stmt ast.Stmt, aliases importAliases) string {
 }
 
 func buildImportAliases(file *ast.File) importAliases {
-	aliases := make(importAliases)
-	stdlib := stdlibSpacingImports()
+	var aliases importAliases
 
 	for _, spec := range file.Imports {
 		path, err := strconv.Unquote(spec.Path.Value)
@@ -350,7 +337,7 @@ func buildImportAliases(file *ast.File) importAliases {
 			continue
 		}
 
-		defaultName, ok := stdlib[path]
+		defaultName, ok := stdlibSpacingDefault(path)
 
 		if !ok {
 			continue
@@ -364,6 +351,10 @@ func buildImportAliases(file *ast.File) importAliases {
 
 		if name == "_" || name == "." || strings.TrimSpace(name) == "" {
 			continue
+		}
+
+		if aliases == nil {
+			aliases = make(importAliases, 4)
 		}
 
 		aliases[name] = path
@@ -511,10 +502,10 @@ func isShortAssignStmt(stmt ast.Stmt) bool {
 	return ok && assign.Tok == token.DEFINE
 }
 
-func isAnonymousFuncAssignmentStmt(stmt ast.Stmt, fset *token.FileSet) bool {
+func isAnonymousFuncAssignmentStmt(stmt ast.Stmt, tf *token.File) bool {
 	switch typed := stmt.(type) {
 	case *ast.AssignStmt:
-		return hasAnonymousFuncInitializerExpr(typed.Rhs, fset)
+		return hasAnonymousFuncInitializerExpr(typed.Rhs, tf)
 	case *ast.DeclStmt:
 		genDecl, ok := typed.Decl.(*ast.GenDecl)
 
@@ -529,7 +520,7 @@ func isAnonymousFuncAssignmentStmt(stmt ast.Stmt, fset *token.FileSet) bool {
 				continue
 			}
 
-			if hasAnonymousFuncInitializerExpr(valueSpec.Values, fset) {
+			if hasAnonymousFuncInitializerExpr(valueSpec.Values, tf) {
 				return true
 			}
 		}
@@ -538,23 +529,31 @@ func isAnonymousFuncAssignmentStmt(stmt ast.Stmt, fset *token.FileSet) bool {
 	return false
 }
 
-func hasAnonymousFuncInitializerExpr(exprs []ast.Expr, fset *token.FileSet) bool {
+func hasAnonymousFuncInitializerExpr(exprs []ast.Expr, tf *token.File) bool {
 	return slices.ContainsFunc(exprs, func(expr ast.Expr) bool {
-		return isMultiLineAnonymousFuncInitializerExpr(expr, fset)
+		return isMultiLineAnonymousFuncInitializerExpr(expr, tf)
 	})
 }
 
-func isMultiLineAnonymousFuncInitializerExpr(expr ast.Expr, fset *token.FileSet) bool {
+func isMultiLineAnonymousFuncInitializerExpr(expr ast.Expr, tf *token.File) bool {
 	switch typed := expr.(type) {
 	case *ast.FuncLit:
-		return spansMultipleLines(typed, fset)
+		return spansMultipleLinesFile(typed, tf)
 	case *ast.CallExpr:
 		if _, ok := typed.Fun.(*ast.FuncLit); ok {
-			return spansMultipleLines(typed, fset)
+			return spansMultipleLinesFile(typed, tf)
 		}
 	}
 
 	return false
+}
+
+func spansMultipleLinesFile(node ast.Node, tf *token.File) bool {
+	if node == nil || tf == nil {
+		return false
+	}
+
+	return tf.Line(node.Pos()) != tf.Line(node.End())
 }
 
 func spansMultipleLines(node ast.Node, fset *token.FileSet) bool {
@@ -610,28 +609,46 @@ func lineStartOffset(starts []int, line int) int {
 // offset keeps that order; src itself is returned when there is nothing to
 // insert.
 func applyEdits(src []byte, sets ...map[int]string) []byte {
-	edits := map[int]string{}
+	totalEdits := 0
 
 	for _, set := range sets {
-		for offset, text := range set {
-			edits[offset] += text
-		}
+		totalEdits += len(set)
 	}
 
-	if len(edits) == 0 {
+	if totalEdits == 0 {
 		return src
 	}
 
-	var out bytes.Buffer
+	var edits map[int]string
+
+	if len(sets) == 1 {
+		edits = sets[0]
+	} else {
+		edits = make(map[int]string, totalEdits)
+
+		for _, set := range sets {
+			for offset, text := range set {
+				edits[offset] += text
+			}
+		}
+	}
+
+	extra := 0
+
+	for _, text := range edits {
+		extra += len(text)
+	}
+
+	out := make([]byte, 0, len(src)+extra)
 	last := 0
 
 	for _, offset := range slices.Sorted(maps.Keys(edits)) {
-		out.Write(src[last:offset])
-		out.WriteString(edits[offset])
+		out = append(out, src[last:offset]...)
+		out = append(out, edits[offset]...)
 		last = offset
 	}
 
-	out.Write(src[last:])
+	out = append(out, src[last:]...)
 
-	return out.Bytes()
+	return out
 }

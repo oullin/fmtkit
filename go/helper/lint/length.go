@@ -81,7 +81,8 @@ func (w *lineWalker) line(number, at int, text []byte) (Finding, bool) {
 
 	// A rune is at least a byte and a tab at most TabWidth columns, so this
 	// bound settles most lines without decoding them.
-	if len(text)+bytes.Count(text, []byte("\t"))*(w.limits.TabWidth-1) <= limit {
+	if len(text)*w.limits.TabWidth <= limit ||
+		len(text)+bytes.Count(text, []byte("\t"))*(w.limits.TabWidth-1) <= limit {
 		return Finding{}, false
 	}
 

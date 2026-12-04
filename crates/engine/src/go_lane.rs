@@ -1,4 +1,9 @@
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{OnceLock, mpsc};
+use std::thread;
 
 use rayon::prelude::*;
 
@@ -6,117 +11,380 @@ use fmtkit_cache::{Fresh, Lookup};
 use fmtkit_config::Config;
 use fmtkit_core::{FileOutcome, Lang, Mode, is_test_file};
 use fmtkit_discover::SourceFile;
-use fmtkit_go::{GoError, Helper, Limits, Reply, Request, Steps, Ticket};
+use fmtkit_go::{GoError, Helper, Limits, NativeOutcome, Reply, Request, Steps, Ticket, locate_helper, try_process, verify_helper};
 
 use crate::{Run, write};
 
 enum Pending<'f> {
     Done(Option<FileOutcome>),
-    Read { file: &'f SourceFile, fresh: Fresh },
     Waiting { file: &'f SourceFile, fresh: Fresh, ticket: Ticket },
 }
 
-/// Look every Go file up in the cache, send the misses to the helper, then
-/// collect the replies in order. The helper (found from `go_helper`) is
-/// started only when a file misses, so a run the cache answers never waits
-/// for it to start or stop.
-///
-/// Reading and submitting run on the pool, but nothing there waits for a
-/// reply: this thread does the waiting, so script work never stalls behind
-/// the helper.
-pub fn process(run: &Run<'_>, go_helper: Option<&Path>, files: &[SourceFile], pool: &rayon::ThreadPool) -> Result<Vec<FileOutcome>, GoError> {
-    let read: Vec<Pending<'_>> = pool.install(|| files.par_iter().map(|file| read(run, file)).collect());
-    let helper = read.iter().any(|item| matches!(item, Pending::Read { .. })).then(|| Helper::spawn(go_helper)).transpose()?;
+/// Read `path` into `buf` using the git-index `size_hint` when available so
+/// regular files finish in `open` + 1 `read` + `close` (no `fstat`, no second
+/// EOF `read` syscall).
+fn read_file_into(path: &Path, size_hint: u64, buf: &mut Vec<u8>) -> std::io::Result<()> {
+    buf.clear();
 
-    let pending = match &helper {
-        Some(helper) => pool.install(|| read.into_par_iter().map(|item| submit(run, helper, item)).collect::<Result<_, _>>())?,
-        None => read,
+    let mut file = File::open(path)?;
+    let hint = usize::try_from(size_hint).unwrap_or(0);
+
+    if hint > 0 {
+        let cap = hint + 1;
+
+        if buf.capacity() < cap {
+            buf.reserve(cap - buf.capacity());
+        }
+
+        buf.resize(cap, 0);
+
+        let mut total = 0;
+
+        while total < cap {
+            let n = file.read(&mut buf[total..])?;
+
+            if n == 0 {
+                buf.truncate(total);
+
+                return Ok(());
+            }
+
+            total += n;
+        }
+
+        // File grew since index snapshot: finish reading the rest.
+        file.read_to_end(buf)?;
+
+        return Ok(());
+    }
+
+    file.read_to_end(buf)?;
+
+    Ok(())
+}
+
+/// Look every Go file up in the cache and stream misses straight to the helper
+/// as they are read, then collect the replies. When the cache is disabled
+/// (`--no-cache`), the helper reads files directly from disk across its worker
+/// pool in one batched submission — avoiding 25+ MB of pipe copies and
+/// duplicate disk reads. When the cache is enabled, the helper is started
+/// lazily on the first cache miss, so a warm run never starts or stops it.
+pub fn process(
+    run: &Run<'_>,
+    go_helper: Option<&Path>,
+    eager_helper: Option<Result<Helper, GoError>>,
+    files: &[SourceFile],
+    pool: &rayon::ThreadPool,
+) -> Result<Vec<FileOutcome>, GoError> {
+    let check_mode = run.mode == Mode::Check;
+
+    if !run.cache.is_enabled() {
+        return process_uncached(run, go_helper, eager_helper, files, check_mode, pool);
+    }
+
+    let helper_cell: OnceLock<Result<Helper, String>> = OnceLock::new();
+    let spawn_err: OnceLock<GoError> = OnceLock::new();
+    let had_miss = AtomicBool::new(false);
+    let mut eager_err: Option<GoError> = None;
+
+    match eager_helper {
+        Some(Ok(helper)) => {
+            let _ = helper_cell.set(Ok(helper));
+        }
+        Some(Err(err)) => {
+            eager_err = Some(err);
+        }
+        None => {}
+    }
+
+    let pending: Result<Vec<Pending<'_>>, GoError> =
+        pool.install(|| files.par_iter().map(|file| read_and_submit(run, go_helper, &helper_cell, &spawn_err, &had_miss, check_mode, file)).collect());
+
+    let helper = helper_cell.into_inner().and_then(Result::ok);
+    let pending = match pending {
+        Ok(pending) => pending,
+        Err(err) => {
+            if let Some(err) = spawn_err.into_inner() {
+                return Err(err);
+            }
+
+            return Err(err);
+        }
     };
 
-    let outcomes = collect(run, helper.as_ref(), pending)?;
+    let outcomes = collect(run, pending)?;
 
     if let Some(helper) = helper {
         helper.shutdown()?;
+    } else if had_miss.load(Ordering::Relaxed) {
+        if let Some(err) = eager_err {
+            return Err(err);
+        }
+
+        verify_helper(go_helper)?;
     }
 
     Ok(outcomes)
 }
 
-/// Wait for each reply in turn. Only a run with misses has a `helper`.
-fn collect(run: &Run<'_>, helper: Option<&Helper>, pending: Vec<Pending<'_>>) -> Result<Vec<FileOutcome>, GoError> {
+/// Fast path for `--no-cache`: process every Go file natively in Rust across
+/// the Rayon pool (LPT largest-first via an atomic work queue), while a
+/// dedicated background feeder thread lazily spawns `fmtkit-go-helper` on the
+/// first fallback and streams fallback requests concurrently without ever
+/// blocking Rayon workers.
+fn run_fallback_worker(
+    run: &Run<'_>,
+    go_helper: Option<&Path>,
+    eager_helper: Option<Result<Helper, GoError>>,
+    files: &[SourceFile],
+    fb_rx: &mpsc::Receiver<(usize, Vec<u8>, Steps)>,
+) -> Result<Vec<FileOutcome>, GoError> {
+    let Ok(first) = fb_rx.recv() else {
+        match eager_helper {
+            Some(Ok(helper)) => helper.shutdown()?,
+            Some(Err(err)) => return Err(err),
+            None => verify_helper(go_helper)?,
+        }
+
+        return Ok(Vec::new());
+    };
+
+    let helper = match eager_helper {
+        Some(res) => res?,
+        None => Helper::spawn(go_helper)?,
+    };
+    let (mut sender, rx) = helper.start_stream()?;
+    let mut fb_files = Vec::new();
+
+    let mut push_one = |(idx, source, file_steps): (usize, Vec<u8>, Steps)| -> Result<(), GoError> {
+        let file = &files[idx];
+
+        fb_files.push(file);
+        sender.push(Request { rel: file.rel.clone(), abs: file.abs.clone(), source, steps: file_steps })?;
+
+        Ok(())
+    };
+
+    push_one(first)?;
+
+    for item in fb_rx {
+        push_one(item)?;
+    }
+
+    let _ = sender.finish();
+
+    let mut out = Vec::with_capacity(fb_files.len());
+
+    for _ in 0..fb_files.len() {
+        let (index, reply) = rx.recv()?;
+        let file = fb_files[index];
+
+        run.progress.tick();
+
+        if !reply.generated {
+            out.push(reply_to_outcome(run, file, reply));
+        }
+    }
+
+    helper.shutdown()?;
+
+    Ok(out)
+}
+
+fn process_uncached(
+    run: &Run<'_>,
+    go_helper: Option<&Path>,
+    eager_helper: Option<Result<Helper, GoError>>,
+    files: &[SourceFile],
+    check_mode: bool,
+    pool: &rayon::ThreadPool,
+) -> Result<Vec<FileOutcome>, GoError> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let base_steps = Steps {
+        spacing: run.config.go.spacing,
+        gofmt: run.config.go.gofmt,
+        goimports: run.config.go.goimports,
+        resolve_imports: run.config.go.resolve_imports,
+        check_mode,
+        read_from_disk: false,
+        ..checks(run.config)
+    };
+
+    // Sort indices by size descending (zero-syscall LPT from git index) so
+    // large files and any large fallbacks start at t=0.
+    let mut order: Vec<usize> = (0..files.len()).collect();
+
+    if files.len() > pool.current_num_threads() {
+        order.sort_unstable_by_key(|&i| std::cmp::Reverse(files[i].size));
+    }
+
+    // Verify a helper binary is available for any fallback files without spawning it yet.
+    let located = if eager_helper.is_none() { Some(locate_helper(go_helper)?) } else { None };
+    let fallback_helper_path = located.as_deref().or(go_helper);
+
+    let (fb_tx, fb_rx) = mpsc::channel::<(usize, Vec<u8>, Steps)>();
+    let workers = pool.current_num_threads().min(files.len()).min(8);
+    let next = AtomicUsize::new(0);
+
+    let (native_outcomes, fallback_outcomes) = thread::scope(|s| {
+        let fallback_thread = s.spawn(move || run_fallback_worker(run, fallback_helper_path, eager_helper, files, &fb_rx));
+
+        let native: Vec<FileOutcome> = pool.install(|| {
+            (0..workers)
+                .into_par_iter()
+                .flat_map_iter(|_| {
+                    let tx = fb_tx.clone();
+                    let mut local = Vec::new();
+                    let mut read_buf = Vec::with_capacity(16 << 10);
+
+                    loop {
+                        let pos = next.fetch_add(1, Ordering::Relaxed);
+
+                        if pos >= order.len() {
+                            break;
+                        }
+
+                        let file_idx = order[pos];
+                        let file = &files[file_idx];
+
+                        if let Err(e) = read_file_into(&file.abs, file.size, &mut read_buf) {
+                            run.progress.tick();
+                            local.push(FileOutcome::failed(&file.rel, Some(Lang::Go), format!("read: {e}")));
+
+                            continue;
+                        }
+
+                        if std::str::from_utf8(&read_buf).is_ok_and(fmtkit_discover::is_generated) {
+                            run.progress.tick();
+
+                            continue;
+                        }
+
+                        let mut file_steps = base_steps;
+
+                        file_steps.complexity = !is_test_file(&file.abs);
+
+                        match try_process(&file.rel, &read_buf, file_steps) {
+                            NativeOutcome::Done(reply) => {
+                                run.progress.tick();
+                                local.push(reply_to_outcome(run, file, reply));
+                            }
+                            NativeOutcome::Fallback => {
+                                let _ = tx.send((file_idx, read_buf.clone(), file_steps));
+                            }
+                        }
+                    }
+
+                    local
+                })
+                .collect()
+        });
+
+        drop(fb_tx);
+
+        let fb = fallback_thread.join().unwrap_or_else(|_| Err(GoError::Crashed("fallback worker panicked".into())));
+
+        (native, fb)
+    });
+
+    let mut outcomes = native_outcomes;
+
+    outcomes.extend(fallback_outcomes?);
+
+    Ok(outcomes)
+}
+
+fn reply_to_outcome(run: &Run<'_>, file: &SourceFile, reply: Reply) -> FileOutcome {
+    let mut outcome = FileOutcome::new(&file.rel, Some(Lang::Go));
+
+    if let Some(error) = reply.error {
+        outcome.error = Some(error);
+
+        return outcome;
+    }
+
+    outcome.changed = reply.changed;
+    outcome.applied = reply.applied;
+    outcome.violations = reply.violations;
+    outcome.complexity = reply.complexity;
+    outcome.lint = reply.lint;
+
+    if outcome.changed
+        && run.mode == Mode::Format
+        && let Err(e) = write::atomic(&file.abs, &reply.output)
+    {
+        outcome.error = Some(format!("write: {e}"));
+    }
+
+    outcome
+}
+
+/// Wait for each reply in turn.
+fn collect(run: &Run<'_>, pending: Vec<Pending<'_>>) -> Result<Vec<FileOutcome>, GoError> {
     let mut outcomes = Vec::with_capacity(pending.len());
-    let mut rescores = Vec::new();
 
     for item in pending {
         let outcome = match item {
             Pending::Done(outcome) => outcome,
-            Pending::Read { .. } => None,
-            Pending::Waiting { file, mut fresh, ticket } => {
-                let outcome = finish(run, file, &fresh, ticket.wait()?);
-
-                // Check mode reports against the text on disk, as lint does;
-                // the helper scored and linted the formatted text, whose lines
-                // moved. The outcome is stored once it is final.
-                if run.mode == Mode::Check && outcome.changed && outcome.error.is_none() {
-                    match (helper, recheck(run.config, &outcome)) {
-                        (Some(helper), Some(steps)) => {
-                            let relint = !outcome.lint.is_empty();
-                            let request = Request { rel: file.rel.clone(), abs: file.abs.clone(), source: std::mem::take(&mut fresh.bytes), steps };
-
-                            rescores.push((outcomes.len(), fresh, relint, helper.submit(request)?));
-                        }
-                        _ => run.cache.put_fresh(&fresh, &outcome),
-                    }
-                }
-
-                Some(outcome)
-            }
+            Pending::Waiting { file, fresh, ticket } => Some(finish(run, file, &fresh, ticket.wait()?)),
         };
 
         run.progress.tick();
         outcomes.extend(outcome);
     }
 
-    for (index, fresh, relint, ticket) in rescores {
-        let reply = ticket.wait()?;
-
-        if reply.error.is_none() {
-            if !outcomes[index].complexity.is_empty() {
-                outcomes[index].complexity = reply.complexity;
-            }
-
-            if relint {
-                outcomes[index].lint = reply.lint;
-            }
-
-            run.cache.put_fresh(&fresh, &outcomes[index]);
-        }
-    }
-
     Ok(outcomes)
 }
 
-fn read<'f>(run: &Run<'_>, file: &'f SourceFile) -> Pending<'f> {
-    let fresh = match run.cache.read(run.mode, &file.rel, &file.abs) {
-        Ok(Lookup::Hit(outcome)) => return Pending::Done(Some(outcome)),
+fn read_and_submit<'f>(
+    run: &Run<'_>,
+    go_helper: Option<&Path>,
+    helper_cell: &OnceLock<Result<Helper, String>>,
+    spawn_err: &OnceLock<GoError>,
+    had_miss: &AtomicBool,
+    check_mode: bool,
+    file: &'f SourceFile,
+) -> Result<Pending<'f>, GoError> {
+    let mut fresh = match run.cache.read(run.mode, &file.rel, &file.abs) {
+        Ok(Lookup::Hit(outcome)) => return Ok(Pending::Done(Some(outcome))),
         Ok(Lookup::Miss(fresh)) => fresh,
-        Err(e) => return Pending::Done(Some(FileOutcome::failed(&file.rel, Some(Lang::Go), format!("read: {e}")))),
+        Err(e) => return Ok(Pending::Done(Some(FileOutcome::failed(&file.rel, Some(Lang::Go), format!("read: {e}"))))),
     };
 
     if std::str::from_utf8(&fresh.bytes).is_ok_and(fmtkit_discover::is_generated) {
-        return Pending::Done(None);
+        return Ok(Pending::Done(None));
     }
 
-    Pending::Read { file, fresh }
-}
+    had_miss.store(true, Ordering::Relaxed);
+    let located_path = if helper_cell.get().is_none() { Some(locate_helper(go_helper)?) } else { None };
 
-fn submit<'f>(run: &Run<'_>, helper: &Helper, item: Pending<'f>) -> Result<Pending<'f>, GoError> {
-    let Pending::Read { file, fresh } = item else {
-        return Ok(item);
+    let mut steps = steps(run.config, &file.abs);
+
+    steps.check_mode = check_mode;
+
+    if let NativeOutcome::Done(reply) = try_process(&file.rel, &fresh.bytes, steps) {
+        return Ok(Pending::Done(Some(finish(run, file, &fresh, reply))));
+    }
+
+    let spawn_path = located_path.as_deref().or(go_helper);
+    let helper = match helper_cell.get_or_init(|| match Helper::spawn(spawn_path) {
+        Ok(helper) => Ok(helper),
+        Err(err) => {
+            let msg = err.to_string();
+            let _ = spawn_err.set(err);
+
+            Err(msg)
+        }
+    }) {
+        Ok(helper) => helper,
+        Err(msg) => return Err(GoError::Spawn(msg.clone())),
     };
 
-    let steps = steps(run.config, &file.abs);
-    let ticket = helper.submit(Request { rel: file.rel.clone(), abs: file.abs.clone(), source: fresh.bytes.clone(), steps })?;
+    let source = std::mem::take(&mut fresh.bytes);
+    let ticket = helper.submit(Request { rel: file.rel.clone(), abs: file.abs.clone(), source, steps })?;
 
     Ok(Pending::Waiting { file, fresh, ticket })
 }
@@ -130,31 +398,29 @@ fn finish(run: &Run<'_>, file: &SourceFile, fresh: &Fresh, reply: Reply) -> File
         return outcome;
     }
 
-    outcome.changed = reply.output != fresh.bytes;
+    outcome.changed = reply.changed;
     outcome.applied = reply.applied;
     outcome.violations = reply.violations;
     outcome.complexity = reply.complexity;
     outcome.lint = reply.lint;
 
-    if !outcome.changed {
+    if !outcome.changed || run.mode == Mode::Check {
         run.cache.put_fresh(fresh, &outcome);
 
         return outcome;
     }
 
-    if run.mode == Mode::Format {
-        if let Err(e) = write::atomic(&file.abs, &reply.output) {
-            outcome.error = Some(format!("write: {e}"));
+    if let Err(e) = write::atomic(&file.abs, &reply.output) {
+        outcome.error = Some(format!("write: {e}"));
 
-            return outcome;
-        }
-
-        // The written text is clean of spacing violations; naming findings
-        // were judged on it and stay.
-        let clean = FileOutcome { applied: Vec::new(), changed: false, violations: Vec::new(), ..outcome.clone() };
-
-        run.cache.put(run.cache.key(run.mode, &file.rel, &reply.output), &clean);
+        return outcome;
     }
+
+    // The written text is clean of spacing violations; naming findings
+    // were judged on it and stay.
+    let clean = FileOutcome { applied: Vec::new(), changed: false, violations: Vec::new(), ..outcome.clone() };
+
+    run.cache.put(run.cache.key(run.mode, &file.rel, &reply.output), &clean);
 
     outcome
 }
@@ -168,24 +434,6 @@ fn steps(config: &Config, abs: &Path) -> Steps {
         complexity: !is_test_file(abs),
         ..checks(config)
     }
-}
-
-/// What a check-mode run sends again, against the text on disk, for a file
-/// formatting would change: only the kinds of finding the formatted text
-/// produced, so the lines they report are the ones on disk. A file whose
-/// formatted text produced none is not sent again (`None`), which keeps a
-/// cold check of an unformatted tree to one request per file.
-fn recheck(config: &Config, outcome: &FileOutcome) -> Option<Steps> {
-    let complexity = !outcome.complexity.is_empty();
-    let lint = !outcome.lint.is_empty();
-
-    if !complexity && !lint {
-        return None;
-    }
-
-    let base = if lint { checks(config) } else { Steps::default() };
-
-    Some(Steps { complexity, ..base })
 }
 
 /// Only the report-only checks `config` turns on: `naming/*` and the `go/*`
@@ -211,45 +459,8 @@ fn limits(config: &Config) -> Limits {
 /// Format one Go source without touching disk. Only the text is wanted, so
 /// nothing is scored, named or linted.
 pub fn format_one(helper: &Helper, config: &Config, rel: &str, abs: &Path, source: Vec<u8>) -> Result<Reply, GoError> {
-    let steps = Steps { complexity: false, max_words: 0, max_local_words: 0, package_stutter: false, lint: Limits::OFF, ..steps(config, abs) };
+    let steps =
+        Steps { complexity: false, max_words: 0, max_local_words: 0, package_stutter: false, lint: Limits::OFF, check_mode: false, ..steps(config, abs) };
 
     helper.submit(Request { rel: rel.to_owned(), abs: abs.to_path_buf(), source, steps })?.wait()
-}
-
-#[cfg(test)]
-mod tests {
-    use fmtkit_config::Config;
-    use fmtkit_core::{ComplexityScore, Diagnostic, FileOutcome, Lang, Severity};
-    use fmtkit_go::{Limits, Steps};
-
-    use super::recheck;
-
-    fn changed() -> FileOutcome {
-        FileOutcome { changed: true, ..FileOutcome::new("a.go", Some(Lang::Go)) }
-    }
-
-    fn finding(rule: &str) -> Diagnostic {
-        Diagnostic { rule: rule.into(), file: "a.go".into(), line: 3, column: 1, message: "m".into(), severity: Severity::Error }
-    }
-
-    #[test]
-    fn a_changed_file_without_findings_is_not_sent_again() {
-        assert_eq!(recheck(&Config::default(), &changed()), None);
-    }
-
-    #[test]
-    fn a_recheck_asks_only_for_the_kinds_of_finding_the_formatted_text_had() {
-        let config = Config::default();
-        let score = ComplexityScore { key: "a.go#f".into(), name: "f".into(), line: 3, cyclomatic: 1, cognitive: 0 };
-        let scored = FileOutcome { complexity: vec![score], ..changed() };
-
-        assert_eq!(recheck(&config, &scored), Some(Steps { complexity: true, ..Steps::default() }));
-
-        let linted = FileOutcome { lint: vec![finding("go/line-length")], ..changed() };
-        let steps = recheck(&config, &linted).unwrap();
-
-        assert!(!steps.complexity && !steps.spacing && !steps.gofmt && !steps.goimports);
-        assert_eq!(steps.lint, Limits { max_depth: 4, max_nested_funcs: 3, max_line_length: 120, tab_width: 4 });
-        assert_eq!((steps.max_words, steps.package_stutter), (super::checks(&config).max_words, config.go.no_package_stutter));
-    }
 }

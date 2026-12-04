@@ -15,7 +15,7 @@ use fmtkit_core::ComplexityScore;
 use crate::{Limits, Request, Steps};
 
 /// The protocol version exchanged in the handshake.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The largest accepted value of a frame's length field (256 MiB).
 pub const MAX_FRAME: u32 = 256 << 20;
@@ -75,6 +75,10 @@ pub struct WireReply {
     pub complexity: Vec<ComplexityScore>,
     /// Naming findings against the final text.
     pub lint: Vec<WireViolation>,
+    /// Whether formatting changed the input.
+    pub changed: bool,
+    /// Whether the file carries a generated marker.
+    pub generated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,6 +109,13 @@ pub struct Frame {
 /// Why bytes could not be decoded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError(String);
+
+impl DecodeError {
+    /// Whether decoding stopped because the stream ended mid-frame.
+    pub(crate) fn is_truncated(&self) -> bool {
+        self.0.starts_with("truncated ")
+    }
+}
 
 impl fmt::Display for DecodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -151,11 +162,12 @@ pub fn encode(frame: &Frame, out: &mut Vec<u8>) {
 
 /// The encoded size of a frame carrying `request`, without encoding it.
 pub fn request_frame_len(request: &Request) -> usize {
-    4 + HEADER_LEN as usize + 3 * 4 + request.rel.len() + abs_bytes(&request.abs).len() + request.source.len() + 5 + 2 * 4 + 1 + 4 * 4
+    4 + HEADER_LEN as usize + 3 * 4 + request.rel.len() + abs_bytes(&request.abs).len() + request.source.len() + 5 + 2 * 4 + 1 + 4 * 4 + 2
 }
 
 fn encode_request(request: &Request, out: &mut Vec<u8>) {
-    let Steps { spacing, gofmt, goimports, resolve_imports, complexity, max_words, max_local_words, package_stutter, lint } = request.steps;
+    let Steps { spacing, gofmt, goimports, resolve_imports, complexity, max_words, max_local_words, package_stutter, lint, check_mode, read_from_disk } =
+        request.steps;
 
     put_bytes(out, request.rel.as_bytes());
     put_bytes(out, &abs_bytes(&request.abs));
@@ -172,6 +184,9 @@ fn encode_request(request: &Request, out: &mut Vec<u8>) {
     for limit in [lint.max_depth, lint.max_nested_funcs, lint.max_line_length, lint.tab_width] {
         put_u32(out, limit);
     }
+
+    out.push(u8::from(check_mode));
+    out.push(u8::from(read_from_disk));
 }
 
 fn encode_reply(reply: &WireReply, out: &mut Vec<u8>) {
@@ -196,6 +211,8 @@ fn encode_reply(reply: &WireReply, out: &mut Vec<u8>) {
     }
 
     put_violations(out, &reply.lint);
+    out.push(u8::from(reply.changed));
+    out.push(u8::from(reply.generated));
 }
 
 fn put_violations(out: &mut Vec<u8>, violations: &[WireViolation]) {
@@ -342,6 +359,8 @@ fn decode_request(cursor: &mut Cursor<'_>) -> Result<Request, DecodeError> {
         max_local_words: cursor.u32()?,
         package_stutter: cursor.bool()?,
         lint: Limits { max_depth: cursor.u32()?, max_nested_funcs: cursor.u32()?, max_line_length: cursor.u32()?, tab_width: cursor.u32()? },
+        check_mode: cursor.bool()?,
+        read_from_disk: cursor.bool()?,
     };
 
     Ok(Request { rel, abs, source, steps })
@@ -373,8 +392,10 @@ fn decode_reply(cursor: &mut Cursor<'_>) -> Result<WireReply, DecodeError> {
     }
 
     let lint = decode_violations(cursor)?;
+    let changed = cursor.bool()?;
+    let generated = cursor.bool()?;
 
-    Ok(WireReply { error, output, applied, violations, complexity, lint })
+    Ok(WireReply { error, output, applied, violations, complexity, lint, changed, generated })
 }
 
 fn decode_violations(cursor: &mut Cursor<'_>) -> Result<Vec<WireViolation>, DecodeError> {
@@ -487,6 +508,8 @@ mod tests {
                 max_local_words: 1,
                 package_stutter: true,
                 lint: Limits { max_depth: 6, max_nested_funcs: 3, max_line_length: 120, tab_width: 8 },
+                check_mode: false,
+                read_from_disk: false,
             },
         };
 
@@ -503,6 +526,8 @@ mod tests {
                 WireViolation { rule: "naming/no-package-stutter".into(), line: 3, column: 6, message: "stutters".into() },
                 WireViolation { rule: "go/line-length".into(), line: 4, column: 121, message: "This line has a length of 130. Maximum allowed is 120.".into() },
             ],
+            changed: true,
+            generated: false,
         };
 
         let error = WireReply { error: "gofmt: 1:1: expected 'package', found 'EOF'".into(), ..WireReply::default() };
@@ -577,8 +602,8 @@ mod tests {
         trailing.push(0);
 
         let mut bad_bool = fixture("process");
-        // The last bool, package_stutter, sits before the four u32 go/* limits.
-        let last = bad_bool.len() - 17;
+        // The last bool, check_mode, sits at the end of the request.
+        let last = bad_bool.len() - 1;
 
         bad_bool[last] = 2;
 
@@ -631,12 +656,23 @@ mod tests {
             prop::collection::vec(arb_violation(), 0..4),
             prop::collection::vec(score, 0..4),
             prop::collection::vec(arb_violation(), 0..4),
+            any::<bool>(),
+            any::<bool>(),
         )
-            .prop_map(|(error, output, applied, violations, complexity, lint)| WireReply { error, output, applied, violations, complexity, lint })
+            .prop_map(|(error, output, applied, violations, complexity, lint, changed, generated)| WireReply {
+                error,
+                output,
+                applied,
+                violations,
+                complexity,
+                lint,
+                changed,
+                generated,
+            })
     }
 
     fn arb_request() -> impl Strategy<Value = Request> {
-        (arb_string(), "/[a-z/]{0,12}", prop::collection::vec(any::<u8>(), 0..64), any::<[bool; 6]>(), any::<[u32; 6]>()).prop_map(
+        (arb_string(), "/[a-z/]{0,12}", prop::collection::vec(any::<u8>(), 0..64), any::<[bool; 8]>(), any::<[u32; 6]>()).prop_map(
             |(rel, abs, source, flags, limits)| Request {
                 rel,
                 abs: PathBuf::from(abs),
@@ -651,6 +687,8 @@ mod tests {
                     max_local_words: limits[1],
                     package_stutter: flags[5],
                     lint: Limits { max_depth: limits[2], max_nested_funcs: limits[3], max_line_length: limits[4], tab_width: limits[5] },
+                    check_mode: flags[6],
+                    read_from_disk: flags[7],
                 },
             },
         )

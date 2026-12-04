@@ -5,9 +5,10 @@
 //! oxc_linter is a git dependency without a stable API, so nothing outside this
 //! module names its types. See docs/oxc-upgrade.md.
 
+use std::cell::OnceCell;
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use oxc_allocator::Allocator;
 use oxc_diagnostics::{OxcDiagnostic, Severity as OxcSeverity};
@@ -54,6 +55,8 @@ pub const UNUSED_DIRECTIVE_RULE: &str = "unused-directive";
 #[derive(Default)]
 pub struct Natives {
     pub rules: Vec<Box<dyn Rule>>,
+    pub dispatch: rules::Dispatch,
+    pub fix_dispatch: rules::Dispatch,
     pub severities: FxHashMap<&'static str, Severity>,
     pub exempt: Exempt,
     /// How a directive that suppresses nothing is reported, when it is.
@@ -63,6 +66,7 @@ pub struct Natives {
 /// The configuration both linters are built from.
 pub struct Built {
     pub store: ConfigStore,
+    pub fix_rc: Map<String, Value>,
     pub natives: Natives,
     pub unused_directives: Option<AllowWarnDeny>,
     /// The type-aware rules named on for some file, normalized
@@ -159,12 +163,62 @@ pub fn build(config: &fmtkit_config::Lint) -> Result<Built, LintError> {
 
     let store = build_store(&base).map_err(|message| attribute_error(&base, &oxc_rules, message))?;
 
+    natives.dispatch = rules::Dispatch::build(&natives.rules);
+    natives.fix_dispatch = rules::Dispatch::build_fixable(&natives.rules);
     natives.exempt = exemptions(&config.exempt, &registry, &natives, &store, &base)?;
 
     let unused_directives = natives.unused_directives;
+    let fix_rc = fix_only_rc(&base, &store, &oxc_rules);
     let (type_aware, type_store) = type_aware_store(&base, &oxc_rules);
 
-    Ok(Built { store, natives, unused_directives, type_aware, type_store })
+    Ok(Built { store, fix_rc, natives, unused_directives, type_aware, type_store })
+}
+
+/// Build an oxlintrc containing only enabled rules that can emit a fix, so
+/// follow-up fix rounds skip non-fixable rules entirely.
+fn fix_only_rc(base: &Map<String, Value>, store: &ConfigStore, oxc_rules: &Map<String, Value>) -> Map<String, Value> {
+    let mut rc = base.clone();
+
+    rc.insert("categories".into(), json!({}));
+
+    let mut rules = Map::new();
+
+    for (rule, config) in store.rules().iter() {
+        if !config.severity.is_warn_deny() || !rule.fix().fix_kind().contains(FixKind::Fix) {
+            continue;
+        }
+
+        let key = normalize_rule_name(&format!("{}/{}", rule.plugin_name(), rule.name()));
+        let setting = oxc_rules
+            .get(&key)
+            .or_else(|| (rule.plugin_name() == "eslint").then(|| oxc_rules.get(&format!("typescript/{}", rule.name()))).flatten())
+            .cloned()
+            .unwrap_or_else(|| Value::String(if config.severity == AllowWarnDeny::Deny { "error" } else { "warn" }.to_owned()));
+
+        rules.insert(key, setting);
+    }
+
+    rc.insert("rules".into(), Value::Object(rules));
+
+    if let Some(Value::Array(entries)) = rc.get_mut("overrides") {
+        let mut filtered = Vec::with_capacity(entries.len());
+
+        for mut entry in entries.drain(..) {
+            if let Some(Value::Object(override_rules)) = entry.get_mut("rules") {
+                override_rules.retain(|name, _| fixable_oxc_rule(&normalize_rule_name(name)));
+
+                if override_rules.is_empty() && entry.get("categories").is_none() {
+                    continue;
+                }
+            }
+
+            filtered.push(entry);
+        }
+
+        *entries = filtered;
+    }
+
+    rc
 }
 
 /// The type-aware rules that are named and on, at the top level or in an
@@ -383,9 +437,37 @@ fn owner(key: &str) -> Owner {
     }
 }
 
-/// Whether oxc_linter ships a rule under this normalized name. ESLint rules that
-/// oxlint adapted to TypeScript may also be named `typescript/<rule>`.
-fn known_oxc_rule(key: &str) -> bool {
+struct OxcRuleIndex {
+    known: FxHashSet<(&'static str, &'static str)>,
+    fixable: FxHashSet<(&'static str, &'static str)>,
+    tsgolint: FxHashSet<&'static str>,
+}
+
+static OXC_RULES: LazyLock<OxcRuleIndex> = LazyLock::new(|| {
+    let mut known = FxHashSet::default();
+    let mut fixable = FxHashSet::default();
+    let mut tsgolint = FxHashSet::default();
+
+    known.reserve(oxc_linter::rules::RULES.len());
+
+    for rule in oxc_linter::rules::RULES.iter() {
+        let entry = (rule.plugin_name(), rule.name());
+
+        known.insert(entry);
+
+        if rule.fix().fix_kind().contains(FixKind::Fix) {
+            fixable.insert(entry);
+        }
+
+        if rule.plugin_name() == "typescript" && rule.is_tsgolint_rule() {
+            tsgolint.insert(rule.name());
+        }
+    }
+
+    OxcRuleIndex { known, fixable, tsgolint }
+});
+
+fn split_oxc_key(key: &str) -> (&str, &str) {
     let (plugin, rule) = match key.split_once('/') {
         Some((plugin, rule)) => (plugin, rule),
         None => ("eslint", key),
@@ -398,7 +480,22 @@ fn known_oxc_rule(key: &str) -> bool {
         other => other,
     };
 
-    oxc_linter::rules::RULES.iter().any(|r| r.name() == rule && (r.plugin_name() == internal || (internal == "typescript" && r.plugin_name() == "eslint")))
+    (internal, rule)
+}
+
+/// Whether oxc_linter ships a rule under this normalized name. ESLint rules that
+/// oxlint adapted to TypeScript may also be named `typescript/<rule>`.
+fn known_oxc_rule(key: &str) -> bool {
+    let (internal, rule) = split_oxc_key(key);
+
+    OXC_RULES.known.contains(&(internal, rule)) || (internal == "typescript" && OXC_RULES.known.contains(&("eslint", rule)))
+}
+
+/// Whether the oxc_linter rule named by `key` can ever emit a fix.
+fn fixable_oxc_rule(key: &str) -> bool {
+    let (internal, rule) = split_oxc_key(key);
+
+    OXC_RULES.fixable.contains(&(internal, rule)) || (internal == "typescript" && OXC_RULES.fixable.contains(&("eslint", rule)))
 }
 
 /// Whether oxc_linter runs this normalized rule only with type information
@@ -406,7 +503,7 @@ fn known_oxc_rule(key: &str) -> bool {
 pub fn type_aware(key: &str) -> bool {
     let Some(rule) = key.strip_prefix("typescript/").or_else(|| key.strip_prefix("@typescript-eslint/")) else { return false };
 
-    oxc_linter::rules::RULES.iter().any(|r| r.plugin_name() == "typescript" && r.name() == rule && r.is_tsgolint_rule())
+    OXC_RULES.tsgolint.contains(rule)
 }
 
 /// The type-aware rule a disable directive names, by its bare name. oxc_linter
@@ -455,12 +552,22 @@ pub fn linters(store: ConfigStore, unused_directives: Option<AllowWarnDeny>) -> 
     (check, fix)
 }
 
+/// Build the narrowed fix-only oxc linter lazily on the first multi-round file.
+pub fn fix_only_linter(fix_rc: &Map<String, Value>) -> Option<oxc_linter::Linter> {
+    let store = build_store(fix_rc).ok()?;
+
+    Some(oxc_linter::Linter::new(LintOptions::default(), store, None).with_fix(FixKind::SafeFix))
+}
+
 /// A group of edits that has to be applied together, with the byte range it covers.
 #[derive(Debug, Clone)]
 pub struct FixUnit {
     pub start: u32,
     pub end: u32,
     pub edits: Vec<Edit>,
+    /// Optional structured replacement pieces across `start..end`, allowing
+    /// nested fixes inside `Copy(from, to)` slices to compose bottom-up.
+    pub pieces: Vec<rules::FixPiece>,
 }
 
 impl FixUnit {
@@ -468,7 +575,11 @@ impl FixUnit {
         let start = edits.iter().map(|e| e.start).min()?;
         let end = edits.iter().map(|e| e.end).max()?;
 
-        Some(Self { start, end, edits })
+        Some(Self { start, end, edits, pieces: Vec::new() })
+    }
+
+    fn from_pieces(start: u32, end: u32, pieces: Vec<rules::FixPiece>) -> Self {
+        Self { start, end, edits: Vec::new(), pieces }
     }
 }
 
@@ -480,6 +591,50 @@ pub struct Pass {
     pub syntax_error: bool,
 }
 
+fn native_fix_to_unit(rc: std::rc::Rc<rules::NativeFix>, section_start: u32) -> Option<FixUnit> {
+    match std::rc::Rc::try_unwrap(rc) {
+        Ok(rules::NativeFix::Edits(edits)) => {
+            let edits =
+                if section_start == 0 { edits } else { edits.into_iter().map(|e| Edit::new(e.start + section_start, e.end + section_start, e.text)).collect() };
+
+            FixUnit::new(edits)
+        }
+        Ok(rules::NativeFix::Pieces { start, end, pieces }) => {
+            let pieces = if section_start == 0 {
+                pieces
+            } else {
+                pieces
+                    .into_iter()
+                    .map(|p| match p {
+                        rules::FixPiece::Copy(from, to) => rules::FixPiece::Copy(from + section_start, to + section_start),
+                        lit @ rules::FixPiece::Literal(_) => lit,
+                    })
+                    .collect()
+            };
+
+            Some(FixUnit::from_pieces(start + section_start, end + section_start, pieces))
+        }
+        Err(rc) => match &*rc {
+            rules::NativeFix::Edits(edits) => {
+                let edits = edits.iter().map(|e| Edit::new(e.start + section_start, e.end + section_start, e.text.clone())).collect();
+
+                FixUnit::new(edits)
+            }
+            rules::NativeFix::Pieces { start, end, pieces } => {
+                let pieces = pieces
+                    .iter()
+                    .map(|p| match p {
+                        rules::FixPiece::Copy(from, to) => rules::FixPiece::Copy(from + section_start, to + section_start),
+                        rules::FixPiece::Literal(lit) => rules::FixPiece::Literal(lit.clone()),
+                    })
+                    .collect();
+
+                Some(FixUnit::from_pieces(start + section_start, end + section_start, pieces))
+            }
+        },
+    }
+}
+
 /// One pass over `text`: parse and build semantic once per script section, run
 /// the native rules over it, then hand the same semantic to oxc_linter.
 ///
@@ -487,14 +642,26 @@ pub struct Pass {
 /// rule may then suppress a tsrs finding, which this pass cannot see, so its
 /// unused report carries no fix, and [`judge_type_aware`] withdraws the report
 /// when the directive did suppress one.
-#[allow(clippy::too_many_arguments, reason = "one pass reads every input once")]
-pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, rel: &str, lang: Lang, text: &str, fix: bool, type_checked: bool) -> Pass {
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, reason = "one pass reads every input once")]
+pub fn run(
+    oxc: &oxc_linter::Linter,
+    natives: &Natives,
+    allocator: &Allocator,
+    rel: &str,
+    lang: Lang,
+    text: &str,
+    fix: bool,
+    type_checked: bool,
+    collect_diagnostics: bool,
+) -> Pass {
     let path = Path::new(rel);
-    let index = LineIndex::new(text);
+    let index_cell: OnceCell<LineIndex> = OnceCell::new();
+    let line_index = || index_cell.get_or_init(|| LineIndex::new(text));
     let sections = sections(path, lang, text);
     let mut pass = Pass { diagnostics: Vec::new(), fixes: Vec::new(), syntax_error: false };
     let mut hosts = Vec::with_capacity(sections.len());
     let exempt = natives.exempt.for_file(rel);
+    let dispatch = if collect_diagnostics { &natives.dispatch } else { &natives.fix_dispatch };
 
     for section in sections {
         let source_text = allocator.alloc_str(section.source_text);
@@ -504,7 +671,11 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
 
         if !parsed.diagnostics.is_empty() {
             pass.syntax_error = true;
-            push_syntax_errors(&mut pass.diagnostics, rel, &index, section.start, parsed.diagnostics.into_iter());
+
+            if collect_diagnostics {
+                push_syntax_errors(&mut pass.diagnostics, rel, line_index(), section.start, parsed.diagnostics.into_iter());
+            }
+
             continue;
         }
 
@@ -512,7 +683,11 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
 
         if !built.diagnostics.is_empty() {
             pass.syntax_error = true;
-            push_syntax_errors(&mut pass.diagnostics, rel, &index, section.start, built.diagnostics.into_iter());
+
+            if collect_diagnostics {
+                push_syntax_errors(&mut pass.diagnostics, rel, line_index(), section.start, built.diagnostics.into_iter());
+            }
+
             continue;
         }
 
@@ -527,7 +702,13 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
 
         let host = ContextSubHost::new(semantic, record, section.start, options);
 
-        for finding in rules::run_all(&natives.rules, host.semantic(), rel) {
+        let mut seen_fix_ptrs: FxHashSet<usize> = FxHashSet::default();
+
+        for finding in rules::run_all_dispatched(&natives.rules, dispatch, host.semantic(), rel, fix, collect_diagnostics) {
+            if !collect_diagnostics && finding.fix.is_none() {
+                continue;
+            }
+
             // A directive may still name a `quality/*` rule by its `anti-slop/*` alias.
             let directives = host.disable_directives();
             let suppressed = directives.contains(finding.rule, finding.span)
@@ -537,23 +718,26 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
                 continue;
             }
 
-            let severity = natives.severities.get(finding.rule).copied().unwrap_or(Severity::Error);
-            let start = finding.span.start + section.start;
-            let (line, column) = index.line_col(start);
+            if collect_diagnostics {
+                let severity = natives.severities.get(finding.rule).copied().unwrap_or(Severity::Error);
+                let start = finding.span.start + section.start;
+                let (line, column) = line_index().line_col(start);
 
-            pass.diagnostics.push(Diagnostic {
-                rule: finding.name.map_or_else(|| finding.rule.to_owned(), |name| format!("{}/{name}", finding.rule)),
-                file: rel.to_owned(),
-                line,
-                column,
-                message: finding.message,
-                severity,
-            });
+                pass.diagnostics.push(Diagnostic {
+                    rule: finding.name.map_or_else(|| finding.rule.to_owned(), |name| format!("{}/{name}", finding.rule)),
+                    file: rel.to_owned(),
+                    line,
+                    column,
+                    message: finding.message,
+                    severity,
+                });
+            }
 
-            if fix {
-                let edits = finding.fix.into_iter().map(|e| Edit::new(e.start + section.start, e.end + section.start, e.text)).collect();
-
-                pass.fixes.extend(FixUnit::new(edits));
+            if fix
+                && let Some(rc) = finding.fix
+                && seen_fix_ptrs.insert(std::rc::Rc::as_ptr(&rc).cast::<()>() as usize)
+            {
+                pass.fixes.extend(native_fix_to_unit(rc, section.start));
             }
         }
 
@@ -569,11 +753,22 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
     // that is not a Vue file, whose unused ones it leaves to the caller.
     let (mut messages, directives) = oxc.run_with_disable_directives::<false>(path, hosts, allocator, None, None);
 
-    if let (Some(severity), Some(directives)) = (natives.unused_directives, directives) {
+    if collect_diagnostics && let (Some(severity), Some(directives)) = (natives.unused_directives, directives) {
         messages.extend(create_unused_directives_messages(&directives, severity, fix.then_some((FixKind::SafeFix, text))));
     }
 
     for message in messages {
+        if !collect_diagnostics {
+            let Some(unit) = oxc_fix(&message) else { continue };
+            let rule = rule_code(&message.error);
+
+            if !exempt.oxc(&rule) {
+                pass.fixes.push(unit);
+            }
+
+            continue;
+        }
+
         let unused = natives.unused_directives.is_some() && message.error.code.scope.is_none() && message.error.code.number.is_none();
         let mut message = message;
 
@@ -599,7 +794,7 @@ pub fn run(oxc: &oxc_linter::Linter, natives: &Natives, allocator: &Allocator, r
             pass.fixes.push(unit);
         }
 
-        pass.diagnostics.push(to_diagnostic(rel, &index, &message.error, message.span, rule));
+        pass.diagnostics.push(to_diagnostic(rel, line_index(), &message.error, message.span, rule));
     }
 
     pass

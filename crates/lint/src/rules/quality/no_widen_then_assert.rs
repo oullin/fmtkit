@@ -1,8 +1,8 @@
 //! `quality/no-widen-then-assert`: no local `const` that widens a known value
 //! and is later asserted back to a narrower type.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{BindingPattern, Expression, IdentifierReference, TSSignature, TSType, TSTypeOperatorOperator, VariableDeclarationKind, VariableDeclarator};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::{GetSpan, Span};
 
@@ -17,6 +17,10 @@ pub struct NoWidenThenAssert;
 impl Rule for NoWidenThenAssert {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::TSAsExpression, AstType::TSTypeAssertion])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

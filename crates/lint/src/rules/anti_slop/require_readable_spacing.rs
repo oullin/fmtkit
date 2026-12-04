@@ -85,6 +85,10 @@ impl Rule for RequireReadableSpacing {
         NAME
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         match node.kind() {
             AstKind::Program(program) => check(ctx, true, directives(&program.directives).chain(statements(&program.body))),

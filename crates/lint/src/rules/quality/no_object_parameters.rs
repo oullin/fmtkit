@@ -6,6 +6,7 @@
 //! and the message names only the parameter's binding (`d`, not
 //! `d: object = {}`; `x`, not `private readonly x`).
 
+use oxc_ast::AstType;
 use oxc_semantic::AstNode;
 use oxc_span::GetSpan;
 
@@ -21,6 +22,18 @@ pub struct NoObjectParameters;
 impl Rule for NoObjectParameters {
     fn name(&self) -> &'static str {
         NAME
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[
+            AstType::Function,
+            AstType::ArrowFunctionExpression,
+            AstType::TSCallSignatureDeclaration,
+            AstType::TSConstructSignatureDeclaration,
+            AstType::TSMethodSignature,
+            AstType::TSFunctionType,
+            AstType::TSConstructorType,
+        ])
     }
 
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {

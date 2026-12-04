@@ -8,10 +8,12 @@ import (
 
 // walk holds what one pass over a file collects for every check.
 type walk struct {
-	fset    *token.FileSet
-	limits  Limits
-	out     []Finding
-	strings []*ast.BasicLit
+	fset           *token.FileSet
+	tokFile        *token.File
+	limits         Limits
+	collectStrings bool
+	out            []Finding
+	strings        []*ast.BasicLit
 }
 
 // walker visits a file once for both nesting checks, and collects its string
@@ -37,7 +39,7 @@ type walker struct {
 func (w *walker) Visit(node ast.Node) ast.Visitor {
 	switch n := node.(type) {
 	case *ast.BasicLit:
-		if n.Kind == token.STRING {
+		if w.collectStrings && n.Kind == token.STRING {
 			w.strings = append(w.strings, n)
 		}
 
@@ -129,7 +131,13 @@ func (w *walker) call(call *ast.CallExpr) {
 
 func (w *walker) report(rule string, pos token.Pos, format string, level, limit int) {
 	// Physical positions: a //line directive must not move a finding.
-	at := w.fset.PositionFor(pos, false)
+	var at token.Position
+
+	if w.tokFile != nil {
+		at = w.tokFile.PositionFor(pos, false)
+	} else {
+		at = w.fset.PositionFor(pos, false)
+	}
 
 	w.out = append(w.out, Finding{
 		Rule:    rule,

@@ -1,7 +1,7 @@
 //! `sort-jsx-props`.
 
-use oxc_ast::AstKind;
 use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName, JSXElement};
+use oxc_ast::{AstKind, AstType};
 use oxc_semantic::AstNode;
 use oxc_span::GetSpan;
 use serde_json::{Value, json};
@@ -58,6 +58,14 @@ impl Rule for SortJsxProps {
         "perfectionist/sort-jsx-props"
     }
 
+    fn is_fixable(&self) -> bool {
+        true
+    }
+
+    fn handles(&self) -> Option<&'static [AstType]> {
+        Some(&[AstType::JSXElement])
+    }
+
     fn run<'a>(&self, node: &AstNode<'a>, ctx: &mut Context<'_, 'a>) {
         let AstKind::JSXElement(element) = node.kind() else { return };
 
@@ -83,7 +91,7 @@ impl Rule for SortJsxProps {
                 && options.when.selector.as_ref().is_none_or(|selector| selector.matches(nodes, node.id()))
         });
         let file = File::new(ctx, &self.base.directive);
-        let problems = sort(source, &file, options, element);
+        let problems = sort(source, &file, options, element, ctx.fix, ctx.collect_diagnostics);
 
         emit(ctx, problems);
     }
@@ -97,7 +105,7 @@ fn attribute_name(name: &JSXAttributeName<'_>) -> String {
     }
 }
 
-fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>) -> Vec<Problem> {
+fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>, want_fix: bool, want_message: bool) -> Vec<Problem> {
     let src = file.src(text);
     let mut items: Vec<Item> = Vec::new();
     let mut partitions: Vec<Vec<usize>> = vec![Vec::new()];
@@ -137,13 +145,20 @@ fn sort(text: &str, file: &File, options: &Options, element: &JSXElement<'_>) ->
     let sorter = Sorter { options, mode: Mode::Name };
     let report = Report { src, options, items: &items, messages: MESSAGES, partition_comment: &PartitionComment::Off };
 
+    let has_disabled = items.iter().any(|item| item.disabled);
+
     partitions
         .iter()
         .flat_map(|partition| {
             let ordered = sorter.sort_by_groups(&items, partition, false, |_, _| false);
-            let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
 
-            report.run(partition, &ordered, &excluding)
+            if has_disabled {
+                let excluding = sorter.sort_by_groups(&items, partition, true, |_, _| false);
+
+                report.run(partition, &ordered, &excluding, want_fix, want_message)
+            } else {
+                report.run(partition, &ordered, &ordered, want_fix, want_message)
+            }
         })
         .collect()
 }

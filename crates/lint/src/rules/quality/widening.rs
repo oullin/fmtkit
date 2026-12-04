@@ -7,7 +7,7 @@ use oxc_ast::ast::{
     AccessorPropertyType, AssignmentOperator, AssignmentTarget, BindingPattern, Expression, MethodDefinitionType, PropertyDefinitionType, PropertyKey, TSType,
     TSTypeAnnotation, VariableDeclarationKind, VariableDeclarator,
 };
-use oxc_semantic::{AstNode, Semantic, SymbolId};
+use oxc_semantic::{AstNode, NodeId, Semantic, SymbolId};
 use oxc_span::GetSpan;
 use oxc_syntax::number::ToJsString;
 
@@ -15,34 +15,63 @@ use super::super::Context;
 use super::super::anti_slop::shared::types::WideningTarget;
 use super::super::anti_slop::shared::{enclosing_function, parent, strip_parens};
 
+enum Subject<'a> {
+    Binding(&'a str),
+    Property(&'a PropertyKey<'a>),
+    Return(Option<NodeId>),
+    Assertion,
+}
+
+impl<'a> Subject<'a> {
+    fn format(self, semantic: &Semantic<'a>) -> String {
+        match self {
+            Self::Binding(name) => format!("binding `{name}`"),
+            Self::Property(key) => format!("property `{}`", key_name(semantic.source_text(), key)),
+            Self::Return(owner) => format!("return value of `{}`", function_name(semantic, owner.map(|id| semantic.nodes().get_node(id)))),
+            Self::Assertion => "assertion".to_owned(),
+        }
+    }
+}
+
 /// The rule's check, with the classification of explicit target types left
 /// to `classify`: `quality/no-known-value-widening` resolves them lexically.
 pub fn check<'a>(node: &AstNode<'a>, ctx: &mut Context<'_, 'a>, classify: impl FnOnce(&mut Context<'_, 'a>, &'a TSType<'a>) -> Option<WideningTarget>) {
     let semantic = ctx.semantic;
-    let source = semantic.source_text();
     let nodes = semantic.nodes();
 
-    let (expression, target, subject): (&Expression<'a>, Option<&'a TSType<'a>>, String) = match node.kind() {
+    let (expression, target, subject): (&Expression<'a>, Option<&'a TSType<'a>>, Subject<'a>) = match node.kind() {
         AstKind::VariableDeclarator(declarator) => {
+            let Some(target) = annotated(declarator.type_annotation.as_deref()) else {
+                return;
+            };
+
             let (Some(init), BindingPattern::BindingIdentifier(id)) = (&declarator.init, &declarator.id) else {
                 return;
             };
 
-            (init, annotated(declarator.type_annotation.as_deref()), format!("binding `{}`", id.name))
+            (init, Some(target), Subject::Binding(id.name.as_str()))
         }
         AstKind::PropertyDefinition(property) if property.r#type == PropertyDefinitionType::PropertyDefinition => {
+            let Some(target) = annotated(property.type_annotation.as_deref()) else {
+                return;
+            };
+
             let Some(value) = &property.value else {
                 return;
             };
 
-            (value, annotated(property.type_annotation.as_deref()), format!("property `{}`", key_name(source, &property.key)))
+            (value, Some(target), Subject::Property(&property.key))
         }
         AstKind::AccessorProperty(property) if property.r#type == AccessorPropertyType::AccessorProperty => {
+            let Some(target) = annotated(property.type_annotation.as_deref()) else {
+                return;
+            };
+
             let Some(value) = &property.value else {
                 return;
             };
 
-            (value, annotated(property.type_annotation.as_deref()), format!("property `{}`", key_name(source, &property.key)))
+            (value, Some(target), Subject::Property(&property.key))
         }
         AstKind::AssignmentExpression(assignment) if assignment.operator == AssignmentOperator::Assign => {
             let AssignmentTarget::AssignmentTargetIdentifier(left) = &assignment.left else {
@@ -57,11 +86,15 @@ pub fn check<'a>(node: &AstNode<'a>, ctx: &mut Context<'_, 'a>, classify: impl F
                 return;
             };
 
+            let Some(target) = annotated(declarator.type_annotation.as_deref()) else {
+                return;
+            };
+
             let BindingPattern::BindingIdentifier(id) = &declarator.id else {
                 return;
             };
 
-            (&assignment.right, annotated(declarator.type_annotation.as_deref()), format!("binding `{}`", id.name))
+            (&assignment.right, Some(target), Subject::Binding(id.name.as_str()))
         }
         AstKind::ReturnStatement(statement) => {
             let Some(argument) = &statement.argument else {
@@ -75,17 +108,21 @@ pub fn check<'a>(node: &AstNode<'a>, ctx: &mut Context<'_, 'a>, classify: impl F
                 _ => None,
             });
 
-            (argument, annotated(return_type), format!("return value of `{}`", function_name(semantic, owner)))
+            (argument, annotated(return_type), Subject::Return(owner.map(AstNode::id)))
         }
         AstKind::ArrowFunctionExpression(arrow) => {
+            let Some(target) = annotated(arrow.return_type.as_deref()) else {
+                return;
+            };
+
             let Some(body) = arrow.body.as_expression() else {
                 return;
             };
 
-            (body, annotated(arrow.return_type.as_deref()), format!("return value of `{}`", function_name(semantic, Some(node))))
+            (body, Some(target), Subject::Return(Some(node.id())))
         }
-        AstKind::TSAsExpression(it) if !has_parent_assertion(semantic, node) => (&it.expression, Some(&it.type_annotation), "assertion".to_owned()),
-        AstKind::TSTypeAssertion(it) if !has_parent_assertion(semantic, node) => (&it.expression, Some(&it.type_annotation), "assertion".to_owned()),
+        AstKind::TSAsExpression(it) if !has_parent_assertion(semantic, node) => (&it.expression, Some(&it.type_annotation), Subject::Assertion),
+        AstKind::TSTypeAssertion(it) if !has_parent_assertion(semantic, node) => (&it.expression, Some(&it.type_annotation), Subject::Assertion),
         _ => return,
     };
 
@@ -103,6 +140,7 @@ pub fn check<'a>(node: &AstNode<'a>, ctx: &mut Context<'_, 'a>, classify: impl F
 
     if has_known_evidence(semantic, expression, &mut Vec::new()) {
         let target = destination.as_str();
+        let subject = subject.format(semantic);
 
         ctx.report(
             strip_parens(expression).span(),

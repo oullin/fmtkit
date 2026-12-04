@@ -10,7 +10,7 @@ use fmtkit_config::TsFormat;
 use fmtkit_core::{Edit, EditSet, Lang};
 use proptest::prelude::*;
 
-use crate::pipeline::{FLUENT, FULL, SEGMENT, Stage, run, run_round};
+use crate::pipeline::{FLUENT, FULL, SEGMENT, ScoreTarget, Stage, run, run_round};
 use crate::{Formatted, TsError, format_embedded, format_source, validate};
 
 fn lines(lines: &[&str]) -> String {
@@ -22,7 +22,7 @@ fn lang(rel: &str) -> Lang {
 }
 
 fn schedule(stages: &[Stage], rel: &str, source: &str) -> Result<Formatted, TsError> {
-    run(rel, crate::syntax::source_type(lang(rel), rel).expect("a script"), source, &TsFormat::default(), false, stages)
+    run(rel, crate::syntax::source_type(lang(rel), rel).expect("a script"), source, &TsFormat::default(), ScoreTarget::None, false, stages)
 }
 
 /// One round of `stages`, where a stage budget is the last word.

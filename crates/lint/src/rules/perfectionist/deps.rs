@@ -17,31 +17,59 @@ pub struct Reference<'a> {
 }
 
 fn containing(spans: &[Span], span: Span) -> Option<usize> {
-    spans.iter().position(|outer| outer.start <= span.start && outer.end >= span.end)
+    let idx = spans.partition_point(|outer| outer.start <= span.start);
+
+    idx.checked_sub(1).filter(|&i| spans[i].end >= span.end)
 }
 
-/// The sorting nodes each sorting node depends on, from the identifiers among
-/// `candidates`: the node declaring each resolved identifier unless `ignore`
-/// skips it, plus whatever `additional` returns.
-pub fn referenced<'a>(
+/// The sorting nodes each sorting node depends on, from the identifiers in the
+/// AST subtree rooted at `root`: the node declaring each resolved identifier
+/// unless `ignore` skips it, plus whatever `additional` returns.
+pub fn referenced_in_subtree<'a>(
     semantic: &Semantic<'a>,
-    candidates: &[NodeId],
+    root: NodeId,
     spans: &[Span],
     ignore: impl Fn(&Reference<'a>) -> bool,
     additional: impl Fn(&Reference<'a>) -> Vec<usize>,
 ) -> Vec<Vec<usize>> {
     let mut found = vec![Vec::new(); spans.len()];
+
+    if spans.len() < 2 {
+        return found;
+    }
+
+    let nodes = semantic.nodes();
     let scoping = semantic.scoping();
+    let min_start = spans[0].start;
+    let max_end = spans[spans.len() - 1].end;
+    let mut stack = Vec::with_capacity(32);
 
-    for &id in candidates {
-        let AstKind::IdentifierReference(identifier) = semantic.nodes().kind(id) else { continue };
+    stack.push(root);
 
-        let Some(symbol) = identifier.reference_id.get().and_then(|id| scoping.get_reference(id).symbol_id()) else { continue };
+    for index in root.index() + 1..nodes.len() {
+        let id = NodeId::new(index);
+        let parent = nodes.parent_id(id);
+
+        while stack.last() != Some(&parent) {
+            stack.pop();
+
+            if stack.is_empty() {
+                return found;
+            }
+        }
+
+        stack.push(id);
+
+        let AstKind::IdentifierReference(identifier) = nodes.kind(id) else { continue };
+        let Some(symbol) = identifier.reference_id.get().and_then(|ref_id| scoping.get_reference(ref_id).symbol_id()) else { continue };
+        let symbol_span = scoping.symbol_span(symbol);
+        let in_range = symbol_span.start >= min_start && symbol_span.end <= max_end;
         let Some(referencing) = containing(spans, identifier.span) else { continue };
         let reference = Reference { node: id, name: identifier.name.as_str(), referencing };
 
-        if !ignore(&reference)
-            && let Some(declared) = containing(spans, scoping.symbol_span(symbol))
+        if in_range
+            && !ignore(&reference)
+            && let Some(declared) = containing(spans, symbol_span)
             && declared != referencing
         {
             found[referencing].push(declared);
@@ -49,7 +77,9 @@ pub fn referenced<'a>(
 
         let extra = additional(&reference);
 
-        found[referencing].extend(extra);
+        if !extra.is_empty() {
+            found[referencing].extend(extra);
+        }
     }
 
     found

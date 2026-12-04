@@ -9,7 +9,7 @@ use ignore::{WalkBuilder, WalkState};
 use crate::filter::Filter;
 use crate::memory::Memory;
 use crate::watch::Sight;
-use crate::{DiscoverError, Walked};
+use crate::{DiscoverError, SourceFile, Walked};
 
 /// Which ignore rules a walk follows.
 #[derive(Debug, Clone)]
@@ -25,8 +25,8 @@ pub(crate) enum Rules {
 
 /// Every file under `root` that `.gitignore` and `.ignore` files do not
 /// exclude, walked in parallel. Used outside git.
-pub(crate) fn all(root: &Path, filter: &Arc<Filter>) -> Result<Walked, DiscoverError> {
-    walk(root, filter, &Rules::Plain, None, None, |_| true)
+pub(crate) fn all(root: &Path, filter: &Arc<Filter>, on_file: Option<&(dyn Fn(&SourceFile) + Sync)>) -> Result<Walked, DiscoverError> {
+    walk(root, filter, &Rules::Plain, None, None, |_| true, on_file)
 }
 
 /// Walk `root` in parallel, recording every file that `rules` do not exclude
@@ -40,14 +40,20 @@ pub(crate) fn walk(
     memory: Option<&Memory>,
     sight: Option<&Sight<'_>>,
     keep: impl Fn(&str) -> bool + Sync,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
 ) -> Result<Walked, DiscoverError> {
     match rules {
-        Rules::Plain => plain(root, filter, keep),
-        Rules::Git { ignore_case, exclude } => git::walk(root, filter, *ignore_case, exclude, memory, sight, walkers(), &keep),
+        Rules::Plain => plain(root, filter, keep, on_file),
+        Rules::Git { ignore_case, exclude } => git::walk(root, filter, *ignore_case, exclude, memory, sight, walkers(), &keep, on_file),
     }
 }
 
-fn plain(root: &Path, filter: &Arc<Filter>, keep: impl Fn(&str) -> bool + Sync) -> Result<Walked, DiscoverError> {
+fn plain(
+    root: &Path,
+    filter: &Arc<Filter>,
+    keep: impl Fn(&str) -> bool + Sync,
+    on_file: Option<&(dyn Fn(&SourceFile) + Sync)>,
+) -> Result<Walked, DiscoverError> {
     let found = Mutex::new(Walked::default());
     let failure = Mutex::new(None);
     let prune = Arc::clone(filter);
@@ -87,7 +93,15 @@ fn plain(root: &Path, filter: &Arc<Filter>, keep: impl Fn(&str) -> bool + Sync) 
                     && let Some(rel) = relative(root, entry.path())
                     && keep(rel)
                 {
+                    let before = sink.walked.files.len();
+
                     sink.walked.see(filter, rel);
+
+                    if let Some(on_file) = on_file
+                        && sink.walked.files.len() > before
+                    {
+                        on_file(&sink.walked.files[before]);
+                    }
                 }
 
                 WalkState::Continue

@@ -14,18 +14,21 @@ pub(crate) enum Embedded {
 impl Embedded {
     /// Classify a language tag case-insensitively. Anything else is left as written.
     pub(crate) fn from_tag(tag: &str) -> Option<Self> {
-        let embedded = match tag.to_ascii_lowercase().as_str() {
-            "ts" | "typescript" => Self::Script(Lang::Ts),
-            "tsx" => Self::Script(Lang::Tsx),
-            "mts" => Self::Script(Lang::Mts),
-            "cts" => Self::Script(Lang::Cts),
-            "js" | "javascript" => Self::Script(Lang::Js),
-            "jsx" => Self::Script(Lang::Jsx),
-            "mjs" => Self::Script(Lang::Mjs),
-            "cjs" => Self::Script(Lang::Cjs),
-            "css" | "postcss" => Self::Style(CssVariant::Css),
-            "scss" => Self::Style(CssVariant::Scss),
-            "less" => Self::Style(CssVariant::Less),
+        let embedded = match tag.len() {
+            2 if tag.eq_ignore_ascii_case("ts") => Self::Script(Lang::Ts),
+            2 if tag.eq_ignore_ascii_case("js") => Self::Script(Lang::Js),
+            3 if tag.eq_ignore_ascii_case("tsx") => Self::Script(Lang::Tsx),
+            3 if tag.eq_ignore_ascii_case("mts") => Self::Script(Lang::Mts),
+            3 if tag.eq_ignore_ascii_case("cts") => Self::Script(Lang::Cts),
+            3 if tag.eq_ignore_ascii_case("jsx") => Self::Script(Lang::Jsx),
+            3 if tag.eq_ignore_ascii_case("mjs") => Self::Script(Lang::Mjs),
+            3 if tag.eq_ignore_ascii_case("cjs") => Self::Script(Lang::Cjs),
+            3 if tag.eq_ignore_ascii_case("css") => Self::Style(CssVariant::Css),
+            4 if tag.eq_ignore_ascii_case("scss") => Self::Style(CssVariant::Scss),
+            4 if tag.eq_ignore_ascii_case("less") => Self::Style(CssVariant::Less),
+            7 if tag.eq_ignore_ascii_case("postcss") => Self::Style(CssVariant::Css),
+            10 if tag.eq_ignore_ascii_case("typescript") => Self::Script(Lang::Ts),
+            10 if tag.eq_ignore_ascii_case("javascript") => Self::Script(Lang::Js),
             _ => return None,
         };
 

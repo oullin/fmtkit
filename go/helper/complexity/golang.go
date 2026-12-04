@@ -41,6 +41,8 @@ func Score(rel string, src []byte) ([]Function, error) {
 func ScoreFile(rel string, fset *token.FileSet, parsed *ast.File) []Function {
 	var out []Function
 
+	tf := fset.File(parsed.Pos())
+
 	for _, decl := range parsed.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 
@@ -50,10 +52,18 @@ func ScoreFile(rel string, fset *token.FileSet, parsed *ast.File) []Function {
 
 		name := FunctionName(fn)
 
+		var line int
+
+		if tf != nil {
+			line = tf.Line(fn.Pos())
+		} else {
+			line = fset.Position(fn.Pos()).Line
+		}
+
 		out = append(out, Function{
 			Key:        rel + "#" + name,
 			Name:       name,
-			Line:       fset.Position(fn.Pos()).Line,
+			Line:       line,
 			Cyclomatic: gocyclo.Complexity(fn),
 			Cognitive:  gocognit.Complexity(fn),
 		})
@@ -81,6 +91,10 @@ func receiverType(fn *ast.FuncDecl) string {
 		return ""
 	}
 
+	if fast, ok := fastReceiverType(fn.Recv.List[0].Type); ok {
+		return fast
+	}
+
 	var buffer strings.Builder
 
 	if err := printer.Fprint(&buffer, token.NewFileSet(), fn.Recv.List[0].Type); err != nil {
@@ -88,4 +102,24 @@ func receiverType(fn *ast.FuncDecl) string {
 	}
 
 	return buffer.String()
+}
+
+func fastReceiverType(expr ast.Expr) (string, bool) {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return t.Name, true
+	case *ast.StarExpr:
+		if inner, ok := fastReceiverType(t.X); ok {
+			return "*" + inner, true
+		}
+	case *ast.IndexExpr:
+		base, ok1 := fastReceiverType(t.X)
+		arg, ok2 := fastReceiverType(t.Index)
+
+		if ok1 && ok2 {
+			return base + "[" + arg + "]", true
+		}
+	}
+
+	return "", false
 }

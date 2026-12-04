@@ -81,12 +81,17 @@ type name struct {
 
 type checker struct {
 	fset     *token.FileSet
+	tokFile  *token.File
 	pkg      string
+	pkgNorm  string
+	stutters bool
 	options  Options
 	findings []Finding
 	// seen dedupes locals within one top-level declaration, so a name
 	// redeclared with := is judged once.
 	seen map[string]bool
+	// sharedVisitor is reused across bodies and values that have no owner.
+	sharedVisitor visitor
 }
 
 // visitor walks expressions and statements for the names they declare.
@@ -181,10 +186,23 @@ func CheckFile(fset *token.FileSet, file *ast.File, options Options) []Finding {
 		return nil
 	}
 
-	c := &checker{fset: fset, pkg: file.Name.Name, options: options}
+	pkg := file.Name.Name
+	pkgNorm := strings.ToLower(strings.Map(keepAlphanumeric, pkg))
+	stutters := options.PackageStutter && pkgNorm != "" && pkg != "main" && !strings.HasSuffix(pkg, "_test")
+
+	c := &checker{
+		fset:     fset,
+		tokFile:  fset.File(file.Pos()),
+		pkg:      pkg,
+		pkgNorm:  pkgNorm,
+		stutters: stutters,
+		options:  options,
+		seen:     make(map[string]bool, 16),
+	}
+	c.sharedVisitor = visitor{c: c}
 
 	for _, decl := range file.Decls {
-		c.seen = map[string]bool{}
+		clear(c.seen)
 
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
@@ -217,7 +235,7 @@ func (c *checker) funcDecl(fn *ast.FuncDecl) {
 	c.signature(fn.Type)
 
 	if fn.Body != nil {
-		ast.Walk(visitor{c: c}, fn.Body)
+		ast.Walk(&c.sharedVisitor, fn.Body)
 	}
 }
 
@@ -249,7 +267,9 @@ func (c *checker) genDecl(decl *ast.GenDecl, local bool) {
 			c.valueSpec(s, scope, decl.Tok == token.VAR)
 		case *ast.TypeSpec:
 			c.judge(name{ident: s.Name, kind: scope})
-			ast.Walk(visitor{c: c, owner: s.Name.Name}, s.Type)
+
+			v := visitor{c: c, owner: s.Name.Name}
+			ast.Walk(&v, s.Type)
 		}
 	}
 }
@@ -264,17 +284,17 @@ func (c *checker) valueSpec(spec *ast.ValueSpec, scope kind, variable bool) {
 	}
 
 	for _, value := range spec.Values {
-		ast.Walk(visitor{c: c}, value)
+		ast.Walk(&c.sharedVisitor, value)
 	}
 }
 
-func (v visitor) Visit(node ast.Node) ast.Visitor {
+func (v *visitor) Visit(node ast.Node) ast.Visitor {
 	c := v.c
 
 	switch n := node.(type) {
 	case *ast.FuncLit:
 		c.signature(n.Type)
-		ast.Walk(visitor{c: c}, n.Body)
+		ast.Walk(&c.sharedVisitor, n.Body)
 
 		return nil
 	case *ast.DeclStmt:
@@ -337,7 +357,7 @@ func (c *checker) fields(st *ast.StructType, owner string) {
 			c.judge(name{ident: ident, kind: kindField, owner: owner, variable: true, predicate: isBool(field.Type)})
 		}
 
-		ast.Walk(visitor{c: c}, field.Type)
+		ast.Walk(&c.sharedVisitor, field.Type)
 	}
 }
 
@@ -369,10 +389,9 @@ func (c *checker) judge(n name) {
 		c.seen[n.ident.Name] = true
 	}
 
-	pos := c.fset.Position(n.ident.Pos())
-
 	if c.options.MaxWords > 0 {
 		if message, ok := c.maxWords(n); ok {
+			pos := c.position(n.ident.Pos())
 			c.findings = append(c.findings, Finding{
 				Rule:    MaxWordsRule,
 				Line:    pos.Line,
@@ -382,8 +401,9 @@ func (c *checker) judge(n name) {
 		}
 	}
 
-	if c.options.PackageStutter && n.kind == kindPackage {
+	if c.stutters && n.kind == kindPackage {
 		if message, ok := c.stutter(n.ident.Name); ok {
+			pos := c.position(n.ident.Pos())
 			c.findings = append(c.findings, Finding{
 				Rule:    StutterRule,
 				Line:    pos.Line,
@@ -394,14 +414,27 @@ func (c *checker) judge(n name) {
 	}
 }
 
+func (c *checker) position(p token.Pos) token.Position {
+	if c.tokFile != nil {
+		return c.tokFile.Position(p)
+	}
+
+	return c.fset.Position(p)
+}
+
 func (c *checker) maxWords(n name) (string, bool) {
-	words := Split(n.ident.Name)
-	counted, idiom := discount(n, words)
 	limit := c.options.MaxWords
 
 	if n.kind == kindLocal && c.options.MaxLocalWords > 0 {
 		limit = c.options.MaxLocalWords
 	}
+
+	if asciiMaxWordsAtMost(n.ident.Name, limit) {
+		return "", false
+	}
+
+	words := Split(n.ident.Name)
+	counted, idiom := discount(n, words)
 
 	if counted <= limit {
 		return "", false
@@ -470,9 +503,13 @@ func discount(n name, words []string) (int, string) {
 
 // stutter reports an exported name that starts with the package name.
 func (c *checker) stutter(ident string) (string, bool) {
-	pkg := strings.ToLower(strings.Map(keepAlphanumeric, c.pkg))
+	if !ast.IsExported(ident) {
+		return "", false
+	}
 
-	if !ast.IsExported(ident) || pkg == "" || c.pkg == "main" || strings.HasSuffix(c.pkg, "_test") {
+	pkg := c.pkgNorm
+
+	if len(ident) <= len(pkg) || !asciiStartsWithFoldByte(ident, pkg[0]) {
 		return "", false
 	}
 
@@ -498,6 +535,85 @@ func (c *checker) stutter(ident string) (string, bool) {
 	}
 
 	return "", false
+}
+
+// asciiMaxWordsAtMost reports whether an ASCII identifier cannot split into
+// more than limit words, avoiding Split's slice allocation in the common case.
+func asciiMaxWordsAtMost(s string, limit int) bool {
+	if len(s) == 0 {
+		return true
+	}
+
+	words := 0
+	inWord := false
+
+	for i := 0; i < len(s); i++ {
+		b := s[i]
+
+		if b >= utf8.RuneSelf {
+			return false
+		}
+
+		kind := asciiCharKind(b)
+
+		if kind == 0 {
+			inWord = false
+
+			continue
+		}
+
+		if !inWord {
+			words++
+			inWord = true
+		} else {
+			prev := asciiCharKind(s[i-1])
+			lowerToUpper := (prev == 1 || prev == 3) && kind == 2
+			acronymEnd := prev == 2 && kind == 2 && i+1 < len(s) && asciiCharKind(s[i+1]) == 1
+
+			if lowerToUpper || acronymEnd {
+				words++
+			}
+		}
+
+		if words > limit {
+			return false
+		}
+	}
+
+	return true
+}
+
+func asciiCharKind(b byte) int {
+	switch {
+	case b >= 'a' && b <= 'z':
+		return 1
+	case b >= 'A' && b <= 'Z':
+		return 2
+	case b >= '0' && b <= '9':
+		return 3
+	default:
+		return 0
+	}
+}
+
+func asciiStartsWithFoldByte(ident string, lower byte) bool {
+	for i := 0; i < len(ident); i++ {
+		b := ident[i]
+
+		if b >= utf8.RuneSelf {
+			return true
+		}
+
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') {
+			if b >= 'A' && b <= 'Z' {
+				b += 'a' - 'A'
+			}
+
+			return b == lower
+		}
+	}
+
+	return false
 }
 
 func keepAlphanumeric(r rune) rune {

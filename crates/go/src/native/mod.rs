@@ -797,6 +797,7 @@ func WalkRecursive(n int) int {
             "//go:build a && b || c\n\npackage p\n",
             "//go:build linux\n//go:build darwin\n\npackage p\n",
             "/* license */\n//go:build linux\n\npackage p\n",
+            "package p\n\n//go:build linux\n",
         ] {
             assert!(matches!(try_process("bad.go", bad.as_bytes(), full_steps(true)), NativeOutcome::Fallback), "expected fallback for: {bad:?}");
         }

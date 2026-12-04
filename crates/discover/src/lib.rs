@@ -212,6 +212,15 @@ pub fn discover_with_sink(
     Ok(Discovery { files, missing, modules, git })
 }
 
+/// Result of [`discover_stream`].
+#[derive(Debug, Clone, Default)]
+pub struct StreamDiscovery {
+    pub discovery: Discovery,
+    /// Tracked index paths superseded by a worktree file differing only in case
+    /// under `core.ignoreCase = true`.
+    pub superseded: Vec<String>,
+}
+
 /// Stream a whole-repository uncached discovery straight into `on_file` so
 /// downstream readers and workers begin as soon as `.git/index` is loaded
 /// instead of waiting for the full directory walk to complete.
@@ -225,22 +234,22 @@ pub fn discover_stream(
     files: &fmtkit_config::Files,
     repository: &mut Repository,
     on_file: &(dyn Fn(SourceFile, bool) + Sync),
-) -> Result<Discovery, DiscoverError> {
+) -> Result<StreamDiscovery, DiscoverError> {
     let git = root.join(".git").exists();
     let (prefixes, missing) = resolve_paths(root, scope.cwd.as_deref(), &scope.paths)?;
 
     if prefixes.as_ref().is_some_and(Vec::is_empty) {
-        return Ok(Discovery { files: Vec::new(), missing, modules: Vec::new(), git });
+        return Ok(StreamDiscovery { discovery: Discovery { files: Vec::new(), missing, modules: Vec::new(), git }, superseded: Vec::new() });
     }
 
-    if git && scope.all && prefixes.is_none() {
+    if git && scope.all && scope.paths.is_empty() && prefixes.is_none() {
         let filter = Arc::new(Filter::new(root, &files.exclude, &scope.lanes, None)?);
-        let mut modules = git::all_stream(repository, root, &filter, on_file)?;
+        let (mut modules, superseded) = git::all_stream(repository, root, &filter, on_file)?;
 
         modules.sort_unstable();
         modules.dedup();
 
-        return Ok(Discovery { files: Vec::new(), missing, modules, git });
+        return Ok(StreamDiscovery { discovery: Discovery { files: Vec::new(), missing, modules, git }, superseded });
     }
 
     let sink = |file: &SourceFile| on_file(file.clone(), false);
@@ -248,7 +257,7 @@ pub fn discover_stream(
 
     discovery.files.clear();
 
-    Ok(discovery)
+    Ok(StreamDiscovery { discovery, superseded: Vec::new() })
 }
 
 /// What one walk found.

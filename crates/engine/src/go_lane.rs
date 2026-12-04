@@ -54,20 +54,16 @@ pub(crate) fn process_native_bytes(run: &Run<'_>, base: Steps, file: &SourceFile
 }
 
 /// Consume streamed Go fallback files, spawning `fmtkit-go-helper` lazily on
-/// the first fallback. If no file falls back and `had_go_file` is set, waits on
-/// `verify` (started concurrently when Go files were first seen) or verifies
+/// the first fallback. If no file falls back and `had_go_file` is set, verifies
 /// the helper banner directly.
 pub(crate) fn run_fallback_stream(
     run: &Run<'_>,
     go_helper: Option<&Path>,
-    fb_rx: &crossbeam_channel::Receiver<(SourceFile, Vec<u8>, Steps)>,
+    fb_rx: crossbeam_channel::Receiver<(SourceFile, Vec<u8>, Steps)>,
     had_go_file: &AtomicBool,
-    verify: Option<thread::ScopedJoinHandle<'_, Result<(), GoError>>>,
 ) -> Result<Vec<FileOutcome>, GoError> {
     let Ok(first) = fb_rx.recv() else {
-        if let Some(handle) = verify {
-            handle.join().unwrap_or_else(|_| Err(GoError::Crashed("helper verify panicked".into())))?;
-        } else if had_go_file.load(Ordering::Relaxed) {
+        if had_go_file.load(Ordering::Relaxed) {
             verify_helper(go_helper)?;
         }
 
@@ -109,10 +105,6 @@ pub(crate) fn run_fallback_stream(
     }
 
     helper.shutdown()?;
-
-    if let Some(handle) = verify {
-        handle.join().unwrap_or_else(|_| Err(GoError::Crashed("helper verify panicked".into())))?;
-    }
 
     Ok(out)
 }
@@ -197,20 +189,13 @@ fn run_fallback_worker(
     go_helper: Option<&Path>,
     eager_helper: Option<Result<Helper, GoError>>,
     files: &[SourceFile],
-    fb_rx: &mpsc::Receiver<(usize, Vec<u8>, Steps)>,
-    verify: Option<thread::ScopedJoinHandle<'_, Result<(), GoError>>>,
+    fb_rx: mpsc::Receiver<(usize, Vec<u8>, Steps)>,
 ) -> Result<Vec<FileOutcome>, GoError> {
     let Ok(first) = fb_rx.recv() else {
         match eager_helper {
             Some(Ok(helper)) => helper.shutdown()?,
             Some(Err(err)) => return Err(err),
-            None => {
-                if let Some(handle) = verify {
-                    handle.join().unwrap_or_else(|_| Err(GoError::Crashed("helper verify panicked".into())))?;
-                } else {
-                    verify_helper(go_helper)?;
-                }
-            }
+            None => verify_helper(go_helper)?,
         }
 
         return Ok(Vec::new());
@@ -255,10 +240,6 @@ fn run_fallback_worker(
 
     helper.shutdown()?;
 
-    if let Some(handle) = verify {
-        handle.join().unwrap_or_else(|_| Err(GoError::Crashed("helper verify panicked".into())))?;
-    }
-
     Ok(out)
 }
 
@@ -296,8 +277,7 @@ fn process_uncached(
     let next = AtomicUsize::new(0);
 
     let (native_outcomes, fallback_outcomes) = thread::scope(|s| {
-        let verify_handle = (eager_helper.is_none() && files.len() > 1).then(|| s.spawn(move || verify_helper(fallback_helper_path)));
-        let fallback_thread = s.spawn(move || run_fallback_worker(run, fallback_helper_path, eager_helper, files, &fb_rx, verify_handle));
+        let fallback_thread = s.spawn(move || run_fallback_worker(run, fallback_helper_path, eager_helper, files, fb_rx));
 
         let native: Vec<FileOutcome> = pool.install(|| {
             (0..workers)

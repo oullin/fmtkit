@@ -22,7 +22,7 @@ use serde_json::{Map, Value};
 
 use fmtkit_core::{Diagnostic, EditSet, Lang, LineIndex};
 
-pub use oxc_bridge::{NKZW_TYPE_AWARE, POLICY, PROGRAM_RULE, SYNTAX_RULE, UNUSED_DIRECTIVE_RULE};
+pub use oxc_bridge::{NKZW_TYPE_AWARE, POLICY, PROGRAM_RULE, SYNTAX_RULE, UNUSED_DIRECTIVE_RULE, has_type_aware_config};
 pub use type_aware::TypeAwareError;
 
 /// How many fix-and-relint rounds `lint` runs before giving up on convergence.
@@ -261,11 +261,11 @@ impl Linter {
                     break;
                 }
 
-                let can_narrow = self.natives.unused_directives.is_none() || can_narrow_after_fixes(&text, &pass.fixes);
                 let Some(next) = apply_fixes(&text, pass.fixes) else { break };
 
                 allocator.reset();
 
+                let can_narrow = self.natives.unused_directives.is_none() || (!next.contains("eslint-disable") && !next.contains("oxlint-disable"));
                 let narrow = can_narrow && (report_original || round >= 1);
                 let relinted = if narrow {
                     need_final_check = !report_original;
@@ -521,56 +521,6 @@ fn apply_fixes(text: &str, mut fixes: Vec<oxc_bridge::FixUnit>) -> Option<String
     (out != text).then_some(out)
 }
 
-/// Whether follow-up fix rounds can use the narrowed `fix_only_linter` safely
-/// without missing newly unused disable directives.
-///
-/// Returns `true` when `text` has no `eslint-disable`/`oxlint-disable` comments,
-/// or when every disable directive is line-scoped (`-line` / `-next-line`) and
-/// no applied fix overlaps any directive line or the line immediately after a
-/// `-next-line` directive.
-fn can_narrow_after_fixes(text: &str, fixes: &[oxc_bridge::FixUnit]) -> bool {
-    if !text.contains("-disable") {
-        return true;
-    }
-
-    let bytes = text.as_bytes();
-    let mut pos = 0;
-
-    while let Some(rel) = text[pos..].find("-disable") {
-        let idx = pos + rel;
-
-        pos = idx + "-disable".len();
-
-        let is_directive = text[..idx].ends_with("eslint") || text[..idx].ends_with("oxlint");
-
-        if !is_directive {
-            continue;
-        }
-
-        let after = &text[pos..];
-        let is_next_line = after.starts_with("-next-line");
-        let is_same_line = !is_next_line && after.starts_with("-line");
-
-        if !is_next_line && !is_same_line {
-            // Block-scoped disable directive: conservatively run full linter.
-            return false;
-        }
-
-        let line_start = text[..idx].rfind('\n').map_or(0, |p| p + 1);
-        let line_end = text[pos..].find('\n').map_or(bytes.len(), |p| pos + p + 1);
-        let cover_end = if is_next_line && line_end < bytes.len() { text[line_end..].find('\n').map_or(bytes.len(), |p| line_end + p + 1) } else { line_end };
-
-        let start_u32 = u32::try_from(line_start).unwrap_or(u32::MAX);
-        let end_u32 = u32::try_from(cover_end).unwrap_or(u32::MAX);
-
-        if fixes.iter().any(|u| u.start < end_u32 && start_u32 < u.end) {
-            return false;
-        }
-    }
-
-    true
-}
-
 fn sorted(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics.sort_by(|a, b| (a.line, a.column, &a.rule, &a.message).cmp(&(b.line, b.column, &b.rule, &b.message)));
     diagnostics.dedup();
@@ -643,24 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn can_narrow_after_fixes_respects_disable_directives() {
-        use super::can_narrow_after_fixes;
+    fn multiline_directive_removal_matches_between_check_and_format_modes() {
+        let mut config = Lint { bundled: false, ..Lint::default() };
 
-        let unit = |start, end| FixUnit { start, end, edits: Vec::new(), pieces: Vec::new() };
+        config.rules.insert("no-restricted-imports".into(), serde_json::json!(["error", "fs"]));
+        config.rules.insert("unicorn/prefer-node-protocol".into(), serde_json::json!("error"));
+        config.rules.insert("unused-directive".into(), serde_json::json!("error"));
 
-        assert!(can_narrow_after_fixes("const x = 1;\n", &[unit(0, 5)]));
-        assert!(can_narrow_after_fixes("const cls = 'is-disabled';\n", &[unit(0, 5)]));
+        let linter = Linter::new(&config).expect("linter");
+        let source = "// oxlint-disable-next-line no-restricted-imports\nimport\n  \"fs\";\n";
+        let fmt_out = linter.lint_for("a.ts", Lang::Ts, source, true, false);
+        let chk_out = linter.lint_for("a.ts", Lang::Ts, source, true, true);
 
-        let next_line = "// eslint-disable-next-line no-console\nconsole.log(1);\nvar x = 2;\n";
-        let var_pos = u32::try_from(next_line.find("var").unwrap()).unwrap();
+        assert_eq!(chk_out.fixed, fmt_out.fixed);
+    }
 
-        assert!(can_narrow_after_fixes(next_line, &[unit(var_pos, var_pos + 3)]));
-        assert!(!can_narrow_after_fixes(next_line, &[unit(40, 47)]));
+    #[test]
+    fn has_type_aware_config_detects_presets_and_individual_rules() {
+        let mut config = Lint::default();
 
-        let same_line = "console.log(1); // oxlint-disable-line no-console\nvar x = 2;\n";
+        assert!(!crate::has_type_aware_config(&config));
 
-        assert!(can_narrow_after_fixes(same_line, &[unit(50, 53)]));
-        assert!(!can_narrow_after_fixes(same_line, &[unit(0, 7)]));
-        assert!(!can_narrow_after_fixes("/* eslint-disable */\nvar x = 1;\n", &[unit(21, 24)]));
+        config.rules.insert("eslint/eqeqeq".into(), serde_json::json!("error"));
+        assert!(!crate::has_type_aware_config(&config));
+
+        config.rules.insert("typescript/no-floating-promises".into(), serde_json::json!("off"));
+        assert!(!crate::has_type_aware_config(&config));
+
+        config.rules.insert("typescript/no-floating-promises".into(), serde_json::json!("error"));
+        assert!(crate::has_type_aware_config(&config));
+
+        config.rules.clear();
+        config.type_aware = Some(fmtkit_config::TypeAwarePreset::Nkzw);
+        assert!(crate::has_type_aware_config(&config));
     }
 }

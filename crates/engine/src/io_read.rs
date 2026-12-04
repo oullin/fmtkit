@@ -174,12 +174,12 @@ impl RootDir {
             let mut flags = OFlags::RDONLY | OFlags::CLOEXEC;
 
             if verify_regular {
-                flags |= OFlags::NOFOLLOW;
+                flags |= OFlags::NOFOLLOW | OFlags::NONBLOCK;
             }
 
             return match openat(dir_fd, rel, flags, Mode::empty()) {
                 Ok(fd) => OpenResult::File(File::from(fd)),
-                Err(err) => classify_open_err(io::Error::from(err), verify_regular),
+                Err(err) => classify_open_err(io::Error::from(err), abs, verify_regular),
             };
         }
 
@@ -194,7 +194,7 @@ impl RootDir {
 
         match File::open(abs) {
             Ok(file) => OpenResult::File(file),
-            Err(err) => classify_open_err(err, verify_regular),
+            Err(err) => classify_open_err(err, abs, verify_regular),
         }
     }
 }
@@ -205,7 +205,7 @@ enum OpenResult {
     Err(io::Error),
 }
 
-fn classify_open_err(err: io::Error, verify_regular: bool) -> OpenResult {
+fn classify_open_err(err: io::Error, abs: &Path, verify_regular: bool) -> OpenResult {
     if !verify_regular {
         return OpenResult::Err(err);
     }
@@ -219,7 +219,14 @@ fn classify_open_err(err: io::Error, verify_regular: bool) -> OpenResult {
         return OpenResult::Skip;
     }
 
-    OpenResult::Err(err)
+    // Special files such as Unix domain sockets or writerless FIFOs can fail
+    // `openat` with `ENXIO`/`EOPNOTSUPP`; check `symlink_metadata` so non-regular
+    // entries are skipped while real errors on regular files still surface.
+    match std::fs::symlink_metadata(abs) {
+        Ok(meta) if !meta.file_type().is_file() => OpenResult::Skip,
+        Err(meta_err) if meta_err.kind() == io::ErrorKind::NotFound => OpenResult::Skip,
+        _ => OpenResult::Err(err),
+    }
 }
 
 /// Read all bytes from `file` into `buf`, using `hint` to avoid an extra
@@ -296,6 +303,11 @@ mod tests {
         {
             std::os::unix::fs::symlink(dir.path().join("a.ts"), dir.path().join("link.ts")).expect("symlink");
             assert!(matches!(root.read_into(&gate, "link.ts", &dir.path().join("link.ts"), 0, true, &mut buf), ReadFile::Skip));
+
+            let sock_path = dir.path().join("sock.ts");
+            let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("unix socket");
+
+            assert!(matches!(root.read_into(&gate, "sock.ts", &sock_path, 0, true, &mut buf), ReadFile::Skip));
         }
     }
 }

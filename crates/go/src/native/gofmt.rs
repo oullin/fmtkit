@@ -79,16 +79,23 @@ fn has_non_canonical_build_directive(src: &str) -> bool {
 
     let mut lines = src.lines().peekable();
     let mut saw_build = false;
+    let mut saw_package = false;
     let mut prev_blank_or_start = true;
 
     while let Some(line) = lines.next() {
         let trimmed = line.trim_start();
 
-        if trimmed.starts_with("package ") || trimmed == "package" {
-            break;
+        if !saw_package && (trimmed.starts_with("package ") || trimmed == "package") {
+            saw_package = true;
         }
 
-        if line.contains("//go:build") {
+        if trimmed.starts_with("//go:build") {
+            // `go/printer` relocates `//go:build` comments appearing after
+            // `package` back above the package declaration; fall back.
+            if saw_package {
+                return true;
+            }
+
             let Some(expr) = line.strip_prefix("//go:build ") else {
                 return true;
             };
@@ -100,7 +107,7 @@ fn has_non_canonical_build_directive(src: &str) -> bool {
             }
 
             saw_build = true;
-        } else if trimmed.starts_with("/*") {
+        } else if !saw_package && (line.contains("//go:build") || trimmed.starts_with("/*")) {
             return true;
         }
 

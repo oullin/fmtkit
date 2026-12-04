@@ -88,7 +88,9 @@ pub enum Lookup {
 struct Store {
     path: PathBuf,
     #[cfg(unix)]
-    root_fd: Option<std::os::fd::OwnedFd>,
+    root: PathBuf,
+    #[cfg(unix)]
+    root_fd: RwLock<Option<(u64, u64, std::os::fd::OwnedFd)>>,
     /// Pre-hashed `(version, config_hash, mode)` prefixes for [`Cache::key`].
     key_prefix: [blake3::Hasher; 2],
     /// Pre-hashed `(config_hash, mode)` prefixes for [`Store::path_key`].
@@ -185,14 +187,12 @@ impl Cache {
         };
 
         #[cfg(unix)]
-        let root_fd = {
-            use rustix::fs::{Mode as FsMode, OFlags, open};
-
-            open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, FsMode::empty()).ok()
-        };
+        let root_fd = RwLock::new(open_root_dir(root));
 
         let store = Store {
             path,
+            #[cfg(unix)]
+            root: root.to_path_buf(),
             #[cfg(unix)]
             root_fd,
             key_prefix: [make_key(Mode::Format), make_key(Mode::Check)],
@@ -210,6 +210,7 @@ impl Cache {
     pub fn next_run(&self) {
         if let Some(store) = &self.store {
             store.settled.store(settled_before(SystemTime::now()), Ordering::Relaxed);
+            store.refresh_root_fd();
         }
     }
 
@@ -505,13 +506,34 @@ impl Store {
         Key(*hasher.finalize().as_bytes())
     }
 
+    #[cfg(unix)]
+    fn refresh_root_fd(&self) {
+        use std::os::unix::fs::MetadataExt;
+
+        let current = fs::metadata(&self.root).ok().map(|meta| (meta.dev(), meta.ino()));
+        let same = {
+            let guard = self.root_fd.read().unwrap_or_else(PoisonError::into_inner);
+
+            matches!((&*guard, current), (Some((dev, ino, _)), Some((cdev, cino))) if *dev == cdev && *ino == cino)
+        };
+
+        if !same {
+            *self.root_fd.write().unwrap_or_else(PoisonError::into_inner) = open_root_dir(&self.root);
+        }
+    }
+
+    #[cfg(not(unix))]
+    #[allow(clippy::unused_self)]
+    fn refresh_root_fd(&self) {}
+
     fn stamp_of(&self, rel: &str, path: &Path) -> Option<Stamp> {
         #[cfg(unix)]
-        if let Some(dir_fd) = &self.root_fd
-            && !rel.is_empty()
-            && !Path::new(rel).is_absolute()
-        {
-            return Stamp::of_at(dir_fd, rel);
+        if !rel.is_empty() && !Path::new(rel).is_absolute() && path.strip_prefix(&self.root).is_ok_and(|tail| tail == Path::new(rel)) {
+            let guard = self.root_fd.read().unwrap_or_else(PoisonError::into_inner);
+
+            if let Some((_, _, dir_fd)) = guard.as_ref() {
+                return Stamp::of_at(dir_fd, rel);
+            }
         }
 
         Stamp::of(path)
@@ -647,6 +669,19 @@ impl<V> Shards<V> {
     fn shard(&self, key: &Key) -> &RwLock<FxHashMap<[u8; 32], V>> {
         &self.0[index(key)]
     }
+}
+
+#[cfg(unix)]
+fn open_root_dir(root: &Path) -> Option<(u64, u64, std::os::fd::OwnedFd)> {
+    use rustix::fs::{Mode as FsMode, OFlags, fstat, open};
+
+    let fd = open(root, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, FsMode::empty()).ok()?;
+    let stat = fstat(&fd).ok()?;
+
+    #[allow(clippy::useless_conversion)]
+    let (dev, ino) = (u64::try_from(stat.st_dev).ok()?, u64::try_from(stat.st_ino).ok()?);
+
+    Some((dev, ino, fd))
 }
 
 impl Stamp {

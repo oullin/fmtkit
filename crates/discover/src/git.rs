@@ -3,8 +3,8 @@ use std::fs;
 use std::hash::Hasher;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
 
@@ -49,7 +49,7 @@ pub(crate) fn changed(repository: &mut Repository, root: &Path, filter: &Arc<Fil
         let untracked = scope.spawn(|| {
             let tracked = Tracked::new(&index, ignore_case, None);
 
-            walk::walk(root, filter, &rules, memory, sight.as_ref(), |rel| !tracked.visit(rel), None).map(|walked| walked.files)
+            walk::walk(root, filter, &rules, memory, sight.as_ref(), |rel| !tracked.contains(rel), None).map(|walked| walked.files)
         });
         let worktree = worktree(&repo, &index, &patterns, filter, tracking.as_mut());
 
@@ -115,26 +115,16 @@ pub(crate) fn all(
 
         let mut watch = repository.watched(root).filter(|_| memory.is_some());
         let sight = watch.as_deref_mut().map(|watch| watch.split().1);
-        let mut walked = walk::walk(
-            root,
-            filter,
-            &rules(&repo, ic),
-            memory,
-            sight.as_ref(),
-            |rel| {
-                tracked.visit(rel);
-
-                true
-            },
-            on_file,
-        )?;
+        let mut walked = walk::walk(root, filter, &rules(&repo, ic), memory, sight.as_ref(), |_| true, on_file)?;
 
         if let (Some(seen), Some(watch)) = (sight.map(Sight::into_seen), watch) {
             watch.settle(root, seen);
         }
 
         for file in &mut walked.files {
-            file.size = u64::from(tracked.size_of(&file.rel));
+            if let Some(size) = tracked.visit_and_size(&file.rel) {
+                file.size = u64::from(size);
+            }
         }
 
         for (rel, size) in tracked.unvisited() {
@@ -211,7 +201,7 @@ pub(crate) fn all_stream(
     root: &Path,
     filter: &Arc<Filter>,
     on_file: &(dyn Fn(SourceFile, bool) + Sync),
-) -> Result<Vec<String>, DiscoverError> {
+) -> Result<(Vec<String>, Vec<String>), DiscoverError> {
     let repo = repository.open(root)?;
     let ic = ignore_case(&repo);
     let walk_rules = rules(&repo, ic);
@@ -242,10 +232,19 @@ pub(crate) fn all_stream(
     // Keep walker fast so untracked/go.mod discovery finishes well ahead of
     // compute while avoiding excess APFS thread contention.
     let walk_threads = if cfg!(target_os = "macos") { 3 } else { 6 };
+    let superseded: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     let walked = thread::scope(|scope| {
         let walk_handle = scope.spawn(|| {
             let on_untracked = |file: &SourceFile| {
+                if ic
+                    && let Some(idx_rel) = tracked.exact_rel(&file.rel)
+                    && idx_rel != file.rel
+                    && let Ok(mut list) = superseded.lock()
+                {
+                    list.push(idx_rel.to_owned());
+                }
+
                 on_file(file.clone(), false);
             };
 
@@ -256,7 +255,16 @@ pub(crate) fn all_stream(
                 None,
                 None,
                 walk_threads,
-                |rel| rel == "go.mod" || rel.ends_with("/go.mod") || !tracked.contains(rel),
+                |rel| {
+                    if rel == "go.mod" || rel.ends_with("/go.mod") {
+                        return true;
+                    }
+
+                    match tracked.exact_rel(rel) {
+                        None => true,
+                        Some(idx_rel) => idx_rel != rel,
+                    }
+                },
                 Some(&on_untracked),
             )
         });
@@ -268,7 +276,12 @@ pub(crate) fn all_stream(
         join(walk_handle)
     })?;
 
-    Ok(walked.modules)
+    let mut superseded = superseded.into_inner().unwrap_or_default();
+
+    superseded.sort_unstable();
+    superseded.dedup();
+
+    Ok((walked.modules, superseded))
 }
 
 /// The index's regular files, each flagged once a walk passes it.
@@ -375,11 +388,6 @@ impl<'i> Tracked<'i> {
         }
     }
 
-    /// Flag `rel` as passed; whether it is tracked.
-    fn visit(&self, rel: &str) -> bool {
-        self.get(rel).inspect(|(_, _, visited)| visited.store(true, Ordering::Relaxed)).is_some()
-    }
-
     /// Flag `rel` as passed and return its index size when tracked.
     fn visit_and_size(&self, rel: &str) -> Option<u32> {
         self.get(rel).map(|(_, size, visited)| {
@@ -390,6 +398,10 @@ impl<'i> Tracked<'i> {
 
     fn contains(&self, rel: &str) -> bool {
         self.get(rel).is_some()
+    }
+
+    fn exact_rel(&self, rel: &str) -> Option<&'i str> {
+        self.get(rel).map(|&(entry_rel, _, _)| entry_rel)
     }
 
     fn size_of(&self, rel: &str) -> u32 {
@@ -1030,7 +1042,7 @@ mod tests {
 
         seen.sort();
         assert_eq!(seen, vec![("a.ts".to_owned(), true), ("main.go".to_owned(), true), ("untracked.ts".to_owned(), false)]);
-        assert_eq!(disc.modules, vec![String::new()]);
-        assert!(disc.git);
+        assert_eq!(disc.discovery.modules, vec![String::new()]);
+        assert!(disc.discovery.git);
     }
 }

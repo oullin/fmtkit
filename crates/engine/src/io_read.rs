@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 use crossbeam_channel::{Receiver, Sender};
 
 #[cfg(unix)]
@@ -76,6 +77,7 @@ impl IoGate {
     }
 
     #[inline]
+    #[cfg_attr(not(target_os = "macos"), allow(clippy::unused_self))]
     pub(crate) fn acquire(&self) -> IoPermit<'_> {
         #[cfg(target_os = "macos")]
         {

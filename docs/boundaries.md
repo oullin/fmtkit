@@ -1,6 +1,6 @@
 # TypeScript boundary rules
 
-The native `boundaries/*` rules port the single-file checks from Omniyat's `oc verify boundaries`, and from the Collections domain checks that `oc verify` runs as a plugin. All thirteen rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
+The native `boundaries/*` rules port the single-file checks from Omniyat's `oc verify boundaries`, and from the Collections domain checks that `oc verify` runs as a plugin. All rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
 
 ## Rules
 
@@ -244,3 +244,54 @@ The rules check authored `.ts` and `.tsx` files and skip `.d.ts`, matching the s
 Both implementations inspect syntax without TypeScript type checking. oxc preserves the valid syntax used by these checks, including directives, optional calls, escaped identifiers, and parenthesised types. No detection difference was found in the ported fixtures. Malformed TypeScript differs: the compiler API can recover an AST and emit boundary facts, while fmtkit reports a syntax error and does not run native rules over that file. fmtkit also uses its standard line, column, and diagnostic sorting rather than the extractor's pre-order finding order.
 
 Two checks remain in `oc`: `registered-workspace` needs the workspace registry to establish file ownership, and `undeclared-workspace-dependency` needs that registry plus each package's `package.json`. The frozen-allowlist check also stays there because it compares configuration against a Git baseline. None belongs in a single-file syntax rule.
+
+## Translate the mobile layer policy
+
+`boundaries/layers` assigns each authored TypeScript file under `include` to a configured element and reports files without an element. `include` defaults to `["src/**"]`. It and `exempt` use the ordered path globs described above. The rule is off by default.
+
+List `elements` in priority order. Each entry has a unique `name` and a directory `pattern` that covers that directory and all its descendants. The first matching element wins. In a pattern, `{feature}` captures one whole path segment, such as `living` in `src/features/living`. Put it before any `**` segment.
+
+Each policy allows imports from its `from` element or elements to its `to` element or elements. The policies are checked in order and the first matching allowance applies. The default is `"disallow"`. A feature can import itself. Imports between different captured features require the target feature to appear in that policy's `features` list. A policy may also require a target `category` or restrict its `kind` to `"type-only"` or `"runtime"`. A mixed import, an empty import list, and a side-effect import count as runtime. A non-blank `message` can replace the generated messages.
+
+Relative imports and configured alias prefixes resolve lexically from the importing file or the alias directory. Each alias key and directory ends in `/`. The longest matching prefix wins. Bare packages are skipped. An unclassified target under `include` is a finding. Categories are named file globs. For extensionless targets, they also test the target with `.ts` and `.tsx` appended.
+
+The mobile translation below keeps `documents` and `visitBooking` available to other features. It also preserves the ESLint plugin's default allowances for imports within the same element.
+
+```toml
+"boundaries/layers" = ["error", {
+	default = "disallow",
+	aliases = { "@/" = "src/" },
+	elements = [
+		{ name = "app", pattern = "src/app" },
+		{ name = "ui-v2", pattern = "src/shared/ui-v2" },
+		{ name = "navigation", pattern = "src/navigation" },
+		{ name = "provider", pattern = "src/providers" },
+		{ name = "feature", pattern = "src/features/{feature}" },
+		{ name = "shared-hook", pattern = "src/shared/hooks" },
+		{ name = "shared-util", pattern = "src/shared/utils" },
+		{ name = "service", pattern = "src/services" },
+		{ name = "store", pattern = "src/stores" },
+		{ name = "asset", pattern = "src/assets" },
+		{ name = "i18n", pattern = "src/i18n" },
+		{ name = "config", pattern = "src/config" },
+	],
+	categories = { route-config = "src/navigation/*/routes.ts", form-error-focus = "src/shared/utils/formErrorFocus.ts" },
+	policies = [
+		{ from = "ui-v2", to = "ui-v2" },
+		{ from = "app", to = ["app", "feature", "navigation", "provider"] },
+		{ from = "navigation", to = ["navigation", "config", "asset", "feature", "i18n", "provider", "service", "store", "ui-v2"] },
+		{ from = ["navigation", "ui-v2"], to = "shared-util", category = "form-error-focus" },
+		{ from = "provider", to = ["provider", "config", "i18n", "service", "store", "ui-v2"] },
+		{ from = "feature", to = "navigation", category = "route-config" },
+		{ from = "feature", to = "feature", features = ["documents", "visitBooking"] },
+		{ from = "feature", to = ["config", "i18n", "service", "shared-hook", "asset", "shared-util", "store", "ui-v2"] },
+		{ from = "shared-hook", to = ["shared-hook", "shared-util"] },
+		{ from = "store", to = ["store", "config", "service"] },
+		{ from = "service", to = ["service", "config"] },
+		{ from = "shared-util", to = "shared-util" },
+		{ from = "asset", to = "asset" },
+		{ from = "i18n", to = "i18n" },
+		{ from = "config", to = "config" },
+	],
+}]
+```

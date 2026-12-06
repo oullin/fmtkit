@@ -379,6 +379,7 @@ fn specifiers_share_import_extraction_and_honour_global_exemptions() {
 fn options_reject_unknown_keys_wrong_types_and_unexpanded_packages() {
     for (name, _) in fmtkit_lint::rules::boundaries::RULES {
         let base = match *name {
+            "boundaries/layers" => json!({"elements": [{"name": "app", "pattern": "src/app"}]}),
             "boundaries/reserved-internal-name" => json!({"names": ["lifecycle"]}),
             "boundaries/reserved-specifier" => specifier_options(),
             "boundaries/contracts-segment" => json!({"segments": ["src/**/contracts/**"]}),

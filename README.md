@@ -198,6 +198,10 @@ A rule setting replaces the bundled one entirely, options included, so repeat th
 
 The bundled policy reports a disable directive (`// oxlint-disable-next-line rule`, or its `eslint-` form) that suppresses nothing as an `unused-directive` error, as `@nkzw/oxlint-config` 3.0 does. `fix` removes an unused `oxlint-` directive; it leaves an `eslint-` directive in place, because ESLint may still read it. Configure it as the rule `unused-directive` under `[lint.rules]` (`"warn"`, or `"off"` to stop the reports) or exempt files from it under `[[exempt]]`; it takes no options. Without the bundled policy it is off until you turn it on.
 
+| Rule                                                                        | Use                                                                                                         |
+| --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
+| [`boundaries/layers`](docs/boundaries.md#translate-the-mobile-layer-policy) | Define TypeScript directory layers and allow dependencies by layer, feature, file category, or import kind. |
+
 Type-aware rules (oxc's tsgolint rules, such as `typescript/no-floating-promises`) need the TypeScript type checker. They are opt-in: name one under `[lint.rules]`, or set `[lint] type_aware = "nkzw"` for the ten that `@nkzw/oxlint-config` 3.0 enables, which the bundled policy leaves out. fmtkit then runs them once per run through the native [tsrs](https://www.npmjs.com/package/tsrs) binary (`npm i -D tsrs`) and reports them like any other finding. Directives, `[[exempt]]` entries, and `[lint] ignore` apply to them. A run that needs tsrs and cannot find it exits with code 2 and says how to install it. These findings are not cached and have no fixes; see [Type-aware rules](docs/type-aware.md).
 
 ## Lint exemptions

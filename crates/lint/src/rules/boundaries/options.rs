@@ -107,7 +107,7 @@ fn strings(key: &str, value: &Value) -> Result<Vec<String>, String> {
 }
 
 /// A list of non-blank strings, such as module names or folder names.
-fn names(key: &str, value: &Value) -> Result<Vec<String>, String> {
+pub(super) fn names(key: &str, value: &Value) -> Result<Vec<String>, String> {
     let values = strings(key, value)?;
 
     if values.iter().any(|value| value.trim().is_empty()) {
@@ -185,7 +185,7 @@ pub struct Specifier {
     pub message: String,
 }
 
-fn required(object: &Map<String, Value>, key: &str) -> Result<String, String> {
+pub(super) fn required(object: &Map<String, Value>, key: &str) -> Result<String, String> {
     object.get(key).and_then(Value::as_str).filter(|value| !value.trim().is_empty()).map(str::to_owned).ok_or_else(|| format!("{key} is required"))
 }
 

@@ -1,6 +1,6 @@
 # TypeScript boundary rules
 
-The native `boundaries/*` rules port the single-file checks from Omniyat's `oc verify boundaries`, and from the Collections domain checks that `oc verify` runs as a plugin. All thirteen rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
+The native `boundaries/*` rules port the single-file checks from Omniyat's `oc verify boundaries`, and from the Collections domain checks that `oc verify` runs as a plugin. All rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
 
 ## Rules
 
@@ -52,6 +52,65 @@ Configured findings use `boundaries/reserved-specifier/<name>` as their diagnost
 In `modules` and `tests`, an entry is a module name with the same matching as `match`, except that an entry ending in `*` matches every module that starts with the text before the star: `node:*` matches `node:fs`, and `@framework-*` matches `@framework-go/codec`. A module also passes `contracts-segment` when one of its `/` segments, without a leading `#` or `@`, is `contracts`: `@living/contracts`, `#connector/core/contracts`, and `#contracts` all pass.
 
 `source-root` judges a file by the longest package directory that contains it, so `connector/api/src/worker.ts` passes with the packages `connector` and `connector/api` and the root `src`. Files outside every package are not checked. Use `exempt` for configuration files at a package root, such as `**/vitest.config.ts`.
+
+## Translate the mobile call and import restrictions
+
+`boundaries/restricted-calls` is off by default. Its options contain a `rules` list of named entries and an optional outer `exempt` list. Each entry requires a unique, non-blank `name`, a non-empty `files` list, and a non-blank `message`. `files` and `exempt` use ordered repository-relative globs, with the last matching pattern winning. The outer `exempt` skips every entry for a file.
+
+- `calls` matches bare and member call names. For a bare call through a named import, it also matches the original imported name. The binding determines whether a call uses that import.
+- `members` matches calls with a static member name, including literal computed names. Both call lists accept name globs such as `use*Store`.
+- `imports` matches extracted module specifiers. A plain name such as `@/services` matches itself and its subpaths. A glob such as `@/features/*/api/**` matches the whole specifier. Relative imports are normalised against the importing file and can also match patterns starting with `/` at the repository root. For example, `../composables/*` matches one level under the sibling directory, while `/src/features/*/composables/**` matches from any nesting depth.
+- `except` uses the same patterns as `imports` and exempts matching dependencies from that entry.
+
+Each matching entry reports `boundaries/restricted-calls/<name>` with the configured message verbatim. Severity and suppression use `boundaries/restricted-calls`.
+
+The mobile example keeps React and data access hooks in composables, limits imports from feature presentation files and UI v2, and checks Hermes compatibility across all linted scripts.
+
+```toml
+"boundaries/restricted-calls" = ["error", { rules = [
+	{
+		name = "feature-hooks",
+		files = ["src/features/*/components/**/*.tsx", "src/features/*/screens/**/*.tsx", "!**/*.test.tsx", "!**/*.stories.tsx"],
+		calls = [
+			"useState", "useReducer", "useEffect", "useLayoutEffect", "useMemo", "useCallback", "useContext", "useRef",
+			"useQuery", "useQueries", "useMutation", "useInfiniteQuery", "useQueryClient", "useMutationState",
+			"useIsFetching", "useIsMutating", "useSuspenseQuery", "useSuspenseQueries", "useSuspenseInfiniteQuery",
+			"usePrefetchQuery", "usePrefetchInfiniteQuery", "useQueryErrorResetBoundary", "use*Store",
+		],
+		message = "Move state, effects and data access into a feature composable.",
+	},
+	{
+		name = "component-imports",
+		files = ["src/features/*/components/**/*.tsx", "!**/*.test.tsx", "!**/*.stories.tsx"],
+		imports = [
+			"/src/features/*/composables/**", "/src/features/*/domain/**", "/src/features/*/api/**", "/src/features/*/store/**", "/src/services/**",
+			"@/features/*/composables/**", "@/features/*/domain/**", "@/features/*/api/**", "@/features/*/store/**", "@/services",
+		],
+		message = "Feature components receive state and actions through props.",
+	},
+	{
+		name = "screen-imports",
+		files = ["src/features/*/screens/**/*.tsx", "!**/*.test.tsx", "!**/*.stories.tsx"],
+		imports = [
+			"/src/features/*/domain/**", "/src/features/*/api/**", "/src/features/*/store/**", "/src/services/**",
+			"@/features/*/domain/**", "@/features/*/api/**", "@/features/*/store/**", "@/services",
+		],
+		message = "Feature screens access domain logic, state and services through composables.",
+	},
+	{
+		name = "ui-v2-imports",
+		files = ["src/shared/ui-v2/**"],
+		imports = ["@/features", "@/services", "@/stores", "/src/features/**", "/src/services/**", "/src/stores/**"],
+		message = "UI v2 stays independent of features, services and stores.",
+	},
+	{
+		name = "hermes-to-sorted",
+		files = ["**"],
+		members = ["toSorted"],
+		message = "Hermes has no Array.prototype.toSorted, and Vitest on Node cannot catch it; use [...items].sort().",
+	},
+] }]
+```
 
 ## Translate Collections configuration
 

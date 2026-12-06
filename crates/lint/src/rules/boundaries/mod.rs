@@ -2,6 +2,7 @@
 
 mod options;
 mod pathglob;
+mod restricted_calls;
 mod shared;
 
 use oxc_span::Span;
@@ -15,6 +16,7 @@ use shared::Facts;
 enum Kind {
     ExportedClassCount,
     BarrelOnly,
+    RestrictedCalls,
     RelativeModule,
     ReservedInternalName,
     DynamicPropertyAccess,
@@ -37,6 +39,7 @@ pub fn authored(rel: &str) -> bool {
 pub const RULES: &[(&str, Factory)] = &[
     ("boundaries/exported-class-count", |options| build(Kind::ExportedClassCount, options)),
     ("boundaries/barrel-only", |options| build(Kind::BarrelOnly, options)),
+    (restricted_calls::NAME, |options| build(Kind::RestrictedCalls, options)),
     ("boundaries/relative-module", |options| build(Kind::RelativeModule, options)),
     ("boundaries/reserved-internal-name", |options| build(Kind::ReservedInternalName, options)),
     ("boundaries/dynamic-property-access", |options| build(Kind::DynamicPropertyAccess, options)),
@@ -54,6 +57,9 @@ const CONTRACTS: &str = "a contracts segment may import only contracts and its a
 const ROUTES: &str = "route path string literals are forbidden; reference the route table";
 
 fn build(kind: Kind, options: &[serde_json::Value]) -> Result<Box<dyn Rule>, String> {
+    if kind == Kind::RestrictedCalls {
+        return restricted_calls::build(options);
+    }
     Ok(Box::new(Boundary { kind, options: Options::parse(options, kind)? }))
 }
 

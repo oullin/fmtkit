@@ -1,5 +1,6 @@
 //! Opt-in, single-file TypeScript boundary policies ported from oc.
 
+mod layers;
 mod options;
 mod pathglob;
 mod shared;
@@ -48,6 +49,7 @@ pub const RULES: &[(&str, Factory)] = &[
     ("boundaries/contracts-segment", |options| build(Kind::ContractsSegment, options)),
     ("boundaries/route-literal", |options| build(Kind::RouteLiteral, options)),
     ("boundaries/source-root", |options| build(Kind::SourceRoot, options)),
+    (layers::NAME, layers::build),
 ];
 
 const CONTRACTS: &str = "a contracts segment may import only contracts and its allowed modules";

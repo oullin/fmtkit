@@ -9,9 +9,12 @@ use oxc_semantic::Semantic;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
+use rustc_hash::FxHashSet;
+
 #[derive(Default)]
 pub struct Facts {
     pub specifiers: Vec<(Span, String)>,
+    pub type_only_specifiers: FxHashSet<Span>,
     pub identifiers: Vec<(Span, String)>,
     pub exported_classes: Vec<Span>,
     pub non_barrel: Option<Span>,
@@ -33,7 +36,13 @@ impl Facts {
             match node.kind() {
                 AstKind::Program(program) => facts.layout(program),
                 AstKind::ImportDeclaration(import) => {
-                    facts.literal_specifier(&import.source);
+                    let type_only = import.import_kind == ImportOrExportKind::Type
+                        || import.specifiers.as_ref().is_some_and(|specifiers| {
+                            !specifiers.is_empty() && specifiers.iter().all(|specifier| {
+                                matches!(specifier, ImportDeclarationSpecifier::ImportSpecifier(specifier) if specifier.import_kind == ImportOrExportKind::Type)
+                            })
+                        });
+                    facts.literal_specifier(&import.source, type_only);
 
                     if import.import_kind == ImportOrExportKind::Type
                         && import.specifiers.as_ref().is_some_and(|specifiers| {
@@ -46,11 +55,15 @@ impl Facts {
                         facts.infer_imports.push(import.span);
                     }
                 }
-                AstKind::ExportFromDeclaration(export) => facts.literal_specifier(&export.source),
-                AstKind::ExportAllDeclaration(export) => facts.literal_specifier(&export.source),
+                AstKind::ExportFromDeclaration(export) => {
+                    let type_only = export.export_kind == ImportOrExportKind::Type
+                        || (!export.specifiers.is_empty() && export.specifiers.iter().all(|specifier| specifier.export_kind == ImportOrExportKind::Type));
+                    facts.literal_specifier(&export.source, type_only);
+                }
+                AstKind::ExportAllDeclaration(export) => facts.literal_specifier(&export.source, export.export_kind == ImportOrExportKind::Type),
                 AstKind::TSImportEqualsDeclaration(import) => {
                     if let TSModuleReference::ExternalModuleReference(reference) = &import.module_reference {
-                        facts.literal_specifier(&reference.expression);
+                        facts.literal_specifier(&reference.expression, import.import_kind == ImportOrExportKind::Type);
                     }
                 }
                 AstKind::ImportExpression(import) => facts.specifier(&import.source),
@@ -116,7 +129,7 @@ impl Facts {
 
     fn specifier(&mut self, expression: &Expression<'_>) {
         match expression {
-            Expression::StringLiteral(literal) => self.literal_specifier(literal),
+            Expression::StringLiteral(literal) => self.literal_specifier(literal, false),
             Expression::TemplateLiteral(template) if template.expressions.is_empty() => {
                 if let Some(quasi) = template.quasis.first()
                     && let Some(value) = quasi.value.cooked
@@ -128,8 +141,11 @@ impl Facts {
         }
     }
 
-    fn literal_specifier(&mut self, literal: &StringLiteral<'_>) {
+    fn literal_specifier(&mut self, literal: &StringLiteral<'_>, type_only: bool) {
         self.specifiers.push((literal.span, crate::rules::lossy(literal.value).into_owned()));
+        if type_only {
+            self.type_only_specifiers.insert(literal.span);
+        }
     }
 
     fn layout(&mut self, program: &Program<'_>) {

@@ -41,6 +41,90 @@ pub struct Config {
     pub ts: Ts,
     pub lint: Lint,
     pub complexity: Complexity,
+    pub graph: Graph,
+}
+
+/// The project-graph checks, as `[graph.checks]` names them. Each reports as
+/// `graph/<check>`.
+pub const GRAPH_CHECKS: &[&str] = &[
+    "unused-file",
+    "unused-export",
+    "unused-type",
+    "unused-enum-member",
+    "unresolved-import",
+    "circular-dependency",
+    "re-export-cycle",
+    "unused-dependency",
+    "unlisted-dependency",
+    "dev-dependency-in-production",
+];
+
+/// `[graph]`: the opt-in project-graph pass over every script file in the
+/// repository, run on whole-repository runs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Graph {
+    pub enabled: bool,
+    /// Ordered globs of the files the graph starts from; their exports count as used.
+    pub entry: Vec<String>,
+    /// Ordered globs of files left out of the graph.
+    pub ignore: Vec<String>,
+    /// Ordered globs of test files, which may import devDependencies.
+    pub test: Vec<String>,
+    /// Ordered globs of tooling files, which may import devDependencies.
+    pub tooling: Vec<String>,
+    /// Platform suffixes an extension-less import may resolve through, such as
+    /// `ios` for `./Button` → `./Button.ios.tsx`.
+    pub platforms: Vec<String>,
+    /// Package names (a trailing `*` matches a prefix) never reported as unused.
+    pub ignore_dependencies: Vec<String>,
+    /// A severity per check; a check left out is an error.
+    pub checks: BTreeMap<String, String>,
+    /// Checks that do not apply to some files.
+    pub exempt: Vec<Exemption>,
+}
+
+impl Graph {
+    /// The severity of `check`: `off`, `warn` or `error`.
+    pub fn severity(&self, check: &str) -> &str {
+        match self.checks.get(check).map(String::as_str) {
+            Some("off" | "allow") => "off",
+            Some("warn") => "warn",
+            _ => "error",
+        }
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for (check, severity) in &self.checks {
+            if !GRAPH_CHECKS.contains(&check.as_str()) {
+                return Err(format!("graph.checks: unknown check {check:?}"));
+            }
+
+            if !matches!(severity.as_str(), "off" | "allow" | "warn" | "error" | "deny") {
+                return Err(format!("graph.checks.{check:?}: expected \"off\", \"warn\" or \"error\""));
+            }
+        }
+
+        let lists = [("entry", &self.entry), ("ignore", &self.ignore), ("test", &self.test), ("tooling", &self.tooling)];
+
+        for (key, patterns) in lists.into_iter().chain([("ignore_dependencies", &self.ignore_dependencies), ("platforms", &self.platforms)]) {
+            if patterns.iter().any(|pattern| pattern.trim_start_matches('!').trim().is_empty()) {
+                return Err(format!("graph.{key}: an entry is blank"));
+            }
+        }
+
+        if let Some(platform) = self.platforms.iter().find(|platform| platform.contains(['.', '/'])) {
+            return Err(format!("graph.platforms: {platform:?} must be a bare suffix such as \"ios\""));
+        }
+
+        for entry in &self.exempt {
+            if !entry.rule.strip_prefix("graph/").is_some_and(|check| GRAPH_CHECKS.contains(&check)) {
+                return Err(format!("graph.exempt: {:?} is not a graph check", entry.rule));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,7 +462,10 @@ impl Config {
             return invalid("lint.tsrs must name a file".into());
         }
 
-        validate_exemptions(&self.lint.exempt, "lint.exempt", path)
+        validate_exemptions(&self.lint.exempt, "lint.exempt", path)?;
+        validate_exemptions(&self.graph.exempt, "graph.exempt", path)?;
+
+        self.graph.validate().map_err(|message| ConfigError::Invalid { path: path.to_path_buf(), message })
     }
 
     /// The worker count from the first setting given: the CLI flag, then
@@ -651,6 +738,53 @@ reason = "later"
         assert!(parse("[lint]\ntype_aware = true\n").is_err());
         assert!(parse("[lint]\ntsrs = \" \"\n").unwrap_err().to_string().contains("lint.tsrs must name a file"));
         assert_ne!(parse("[lint]\ntype_aware = \"nkzw\"\n").unwrap().hash(), Config::default().hash());
+    }
+
+    #[test]
+    fn reads_the_graph_table() {
+        let config = parse(
+            r#"
+[graph]
+enabled = true
+entry = ["src/app/**", "index.js"]
+ignore = ["dist/**", "!dist/keep.ts"]
+test = ["**/*.test.ts"]
+tooling = ["scripts/**"]
+platforms = ["ios", "web"]
+ignore_dependencies = ["@storybook/*"]
+
+[graph.checks]
+"unused-type" = "warn"
+"circular-dependency" = "off"
+
+[[graph.exempt]]
+rule = "graph/unused-export"
+reason = "Loaded by name from native code."
+paths = ["src/native.ts"]
+"#,
+        )
+        .unwrap();
+
+        assert!(config.graph.enabled);
+        assert_eq!(config.graph.severity("unused-type"), "warn");
+        assert_eq!(config.graph.severity("circular-dependency"), "off");
+        assert_eq!(config.graph.severity("unused-file"), "error");
+        assert_eq!(config.graph.exempt.len(), 1);
+        assert_eq!(config.hash(), Config::default().hash(), "the graph pass is not cached per file");
+        assert!(!Config::default().graph.enabled);
+    }
+
+    #[test]
+    fn rejects_bad_graph_settings() {
+        let error = |text: &str| parse(text).unwrap_err().to_string();
+
+        assert!(error("[graph.checks]\n\"unused-thing\" = \"error\"\n").contains("unknown check"));
+        assert!(error("[graph.checks]\n\"unused-file\" = \"loud\"\n").contains("expected"));
+        assert!(error("[graph]\nentry = [\" \"]\n").contains("graph.entry: an entry is blank"));
+        assert!(error("[graph]\nplatforms = [\".ios\"]\n").contains("bare suffix"));
+        assert!(error("[[graph.exempt]]\nrule = \"curly\"\nreason = \"r\"\npaths = [\"a.ts\"]\n").contains("not a graph check"));
+        assert!(error("[[graph.exempt]]\nrule = \"graph/unused-file\"\nreason = \"\"\npaths = [\"a.ts\"]\n").contains("reason is empty"));
+        assert!(parse("[graph]\nenable = true\n").is_err());
     }
 
     /// The Go naming checks are off by default; locals fall back to

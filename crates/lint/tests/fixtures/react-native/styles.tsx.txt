@@ -1,0 +1,27 @@
+import { StyleSheet, Text, View, type TextStyle, type ViewStyle } from 'react-native';
+
+import { colours } from './theme';
+
+const styles = StyleSheet.create({
+	card: { backgroundColor: '#FFFFFF', borderColor: colours.border, padding: 8 },
+	title: { color: 'rebeccapurple', fontWeight: 'bold' },
+	shadow: { shadowColor: `rgba(0, 0, 0, 0.2)`, shadowOpacity: 1 },
+	clear: { backgroundColor: 'transparent' },
+});
+
+const banner: ViewStyle = { backgroundColor: 'hsl(0, 100%, 50%)' };
+const label = { color: 'navy' } satisfies TextStyle;
+const plain = { color: 'red' };
+
+export function Card({ active }: { active: boolean }) {
+	return (
+		<View style={[styles.card, { borderColor: active ? '#0a0' : colours.border }, active && { tintColor: 'white' }]}>
+			<Text style={{ color: colours.text, textDecorationColor: 'BLACK' }} contentContainerStyle={{ backgroundColor: '#123' }}>
+				{plain.color}
+			</Text>
+			<Text style={label} testID="title" accessibilityHint="red">
+				{String(banner)}
+			</Text>
+		</View>
+	);
+}

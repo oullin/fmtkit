@@ -55,6 +55,13 @@ fn formats_css_in_js_tags_props_and_styled_jsx() {
     );
 }
 
+/// A fuzz finding: oxc_formatter_css grows an unclosed comment by one line
+/// per run, so the template stays as written and the rest still formats.
+#[test]
+fn keeps_css_with_an_unclosed_comment_as_written() {
+    assert_eq!(format("a.tsx", "const s = create({a:css`a{b:c} /* x`});\n"), "const s = create(\n\t{ a: css`a{b:c} /* x` },\n);\n");
+}
+
 #[test]
 fn formats_graphql_tags_calls_and_comments() {
     let source =

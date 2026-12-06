@@ -114,6 +114,7 @@ fn dispatcher(options: Options) -> FormatDispatcher {
 
         Ok(match route(request.language) {
             Route::Native(NativeLanguage::Graphql) => native(oxc_formatter_graphql::format_to_ir(session, code, options.graphql)),
+            Route::Native(NativeLanguage::Css(_)) if unclosed_comment(code) => DispatchResponse::PreserveOriginal,
             Route::Native(NativeLanguage::Css(variant)) => {
                 // css-in-js parses as SCSS with oxc_formatter's `${}` placeholders.
                 let in_js = request.parent_context_as::<CssInJsTemplate>().is_some();
@@ -145,6 +146,39 @@ fn dispatcher(options: Options) -> FormatDispatcher {
     })
 }
 
+/// Whether `css` ends inside a `/*` comment. oxc_formatter_css prints such a
+/// comment through the end of the template, including the indentation
+/// oxc_formatter put before the closing backtick, so every run adds a line
+/// (see `docs/known-issues.md`). A `/*` inside a quoted string is not a comment.
+fn unclosed_comment(css: &str) -> bool {
+    let bytes = css.as_bytes();
+    let mut i = 0;
+
+    while let Some(&byte) = bytes.get(i) {
+        match byte {
+            b'\\' => i += 2,
+            b'/' if bytes.get(i + 1) == Some(&b'*') => match css.get(i + 2..).and_then(|rest| rest.find("*/")) {
+                Some(end) => i += end + 4,
+                None => return true,
+            },
+            b'\'' | b'"' => {
+                i += 1;
+
+                while let Some(&next) = bytes.get(i) {
+                    i += if next == b'\\' { 2 } else { 1 };
+
+                    if next == byte {
+                        break;
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    false
+}
+
 /// A native branch's result: a parse failure keeps the template as written.
 fn native<E>(result: Result<EmbeddedIr<'_>, E>) -> DispatchResponse<'_> {
     result.map_or(DispatchResponse::PreserveOriginal, DispatchResponse::Formatted)
@@ -152,11 +186,15 @@ fn native<E>(result: Result<EmbeddedIr<'_>, E>) -> DispatchResponse<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use fmtkit_config::TsFormat;
     use oxc_allocator::Allocator;
-    use oxc_formatter_core::{CoreFormatOptions, DispatchRequest, FormatOptions, FormatSession, InputKind};
+    use oxc_formatter_core::{CoreFormatOptions, DispatchRequest, FormatDispatcher, FormatOptions, FormatSession, InputKind, SessionServices};
+    use oxc_formatter_css::{CssEmbeddedIn, CssFormatOptions, CssVariant};
+    use oxc_span::SourceType;
 
-    use super::services;
+    use super::{Options, native, services, unclosed_comment};
     use crate::format::js_options;
 
     /// `text` formatted as `language` and printed on its own; `None` when the
@@ -208,8 +246,49 @@ mod tests {
 
     #[test]
     fn angular_unsupported_and_malformed_requests_stay_as_written() {
-        for (language, text) in [("angular", "<div></div>"), ("toml", "a = 1"), ("css", "a { color: red"), ("graphql", "query {"), ("yaml", "a: [")] {
+        for (language, text) in [
+            ("angular", "<div></div>"),
+            ("toml", "a = 1"),
+            ("css", "a { color: red"),
+            ("css", "a { color: red } /* x"),
+            ("graphql", "query {"),
+            ("yaml", "a: ["),
+        ] {
             assert_eq!(dispatch(language, text), None, "{language} should be preserved");
         }
+    }
+
+    #[test]
+    fn finds_a_comment_left_open_at_the_end() {
+        for css in ["/*", "/**", "a {} /* x", "/* a */ b /*", "'\\'' /*"] {
+            assert!(unclosed_comment(css), "{css:?}");
+        }
+
+        for css in ["", "/**/", "a { b: c } /* x */", "a { b: '/*' }", "a { b: \"/*\" }", "a { b: '\\'/*' }", "\\/*"] {
+            assert!(!unclosed_comment(css), "{css:?}");
+        }
+    }
+
+    /// oxc_formatter_css without the `unclosed_comment` guard. A failure here
+    /// means oxc fixed the drift: drop the guard and its entry in
+    /// `docs/known-issues.md`.
+    #[test]
+    fn an_unclosed_comment_in_css_in_js_still_drifts_upstream() {
+        let options = TsFormat::default();
+        let js = js_options(&options);
+        let css = Options::new(&options, &js).css;
+        let unguarded: FormatDispatcher = Arc::new(move |session: &FormatSession<'_>, request: DispatchRequest<'_>| {
+            let css = CssFormatOptions { variant: CssVariant::Scss, ..css };
+
+            Ok(native(oxc_formatter_css::format_to_ir(session, request.text, css, Some(CssEmbeddedIn::CssInJsTemplate))))
+        });
+        let services = SessionServices { dispatcher: Some(unguarded), ..SessionServices::default() };
+        let run = |text: &str| crate::format::format(&Allocator::default(), text, SourceType::ts(), js_options(&options), &services).expect("formats");
+
+        let once = run("({ s: css`/*` });\n");
+        let twice = run(&once);
+
+        assert_eq!(once, "({\n\ts: css`\n\t\t/*\n\t`,\n});\n");
+        assert_eq!(twice, "({\n\ts: css`\n\t\t/*\n\t\n\t`,\n});\n");
     }
 }

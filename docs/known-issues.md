@@ -69,6 +69,13 @@ Re-run the regression tests after every oxc or markup_fmt upgrade. `upstream_oxf
 - Expected: output that a second run leaves unchanged.
 - fmtkit: the embedded-language dispatcher in `crates/ts/src/embed/dispatcher.rs` keeps a CSS template that ends inside a comment as written. `an_unclosed_comment_in_css_in_js_still_drifts_upstream` fails when oxc fixes this.
 
+### Stray semicolons in a CSS-in-JS template fail a debug assertion
+
+- Input (`.ts`): ``"css`;`"``. Any `css` or `styled.x` template that holds only semicolons and whitespace behaves the same way.
+- Observed: oxc_formatter_css formats the template to no IR at all, and oxc_formatter wraps that in a `block_indent`. Debug builds panic in `oxc_formatter_core/src/write/builders.rs:806` with "BlockIndent's content must produce at least one element". Release builds compile the assertion out and print `"css``;\n"`.
+- Expected: output without the semicolons, for example `"css``;\n"`, which is what oxc_formatter already prints for a template that holds only whitespace.
+- fmtkit: the embedded-language dispatcher in `crates/ts/src/embed/dispatcher.rs` keeps a CSS template whose IR comes back empty as written. `stray_semicolons_still_format_to_no_ir_upstream` fails when oxc changes this.
+
 ## oxc-css-parser
 
 ### A hyphen before a character that cannot start an identifier panics

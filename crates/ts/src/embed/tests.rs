@@ -62,6 +62,15 @@ fn keeps_css_with_an_unclosed_comment_as_written() {
     assert_eq!(format("a.tsx", "const s = create({a:css`a{b:c} /* x`});\n"), "const s = create(\n\t{ a: css`a{b:c} /* x` },\n);\n");
 }
 
+/// A fuzz finding: oxc_formatter_css formats stray semicolons to nothing,
+/// which oxc_formatter cannot wrap, so the template stays as written.
+#[test]
+fn keeps_css_that_formats_to_nothing_as_written() {
+    assert_eq!(format("a.ts", "css`;`;\n"), "css`;`;\n");
+    assert_eq!(format("a.tsx", "const s = create({\n    a: css`\n  ;\n    `,\n});\n"), "const s = create(\n\t{\n\t\ta: css`\n  ;\n    `,\n\t},\n);\n");
+    assert_eq!(format("a.ts", "styled.a`;;`;\n"), "styled.a`;;`;\n");
+}
+
 #[test]
 fn formats_graphql_tags_calls_and_comments() {
     let source =

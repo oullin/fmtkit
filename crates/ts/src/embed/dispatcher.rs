@@ -120,7 +120,13 @@ fn dispatcher(options: Options) -> FormatDispatcher {
                 let in_js = request.parent_context_as::<CssInJsTemplate>().is_some();
                 let (variant, embedded_in) = if in_js { (CssVariant::Scss, Some(CssEmbeddedIn::CssInJsTemplate)) } else { (variant, None) };
 
-                native(oxc_formatter_css::format_to_ir(session, code, CssFormatOptions { variant, ..options.css }, embedded_in))
+                match oxc_formatter_css::format_to_ir(session, code, CssFormatOptions { variant, ..options.css }, embedded_in) {
+                    // Stray semicolons format to nothing, and oxc_formatter wraps
+                    // the result in a `block_indent` that must not be empty (see
+                    // `docs/known-issues.md`).
+                    Ok(EmbeddedIr { ir }) if ir.is_empty() => DispatchResponse::PreserveOriginal,
+                    result => native(result),
+                }
             }
             Route::Native(NativeLanguage::Yaml) => native(oxc_formatter_yaml::format_to_ir(session, code, options.yaml)),
             Route::Native(NativeLanguage::Json(variant)) => {
@@ -267,6 +273,26 @@ mod tests {
         for css in ["", "/**/", "a { b: c } /* x */", "a { b: '/*' }", "a { b: \"/*\" }", "a { b: '\\'/*' }", "\\/*"] {
             assert!(!unclosed_comment(css), "{css:?}");
         }
+    }
+
+    /// oxc_formatter_css still formats stray semicolons to no IR at all, which
+    /// oxc_formatter's `block_indent` around css-in-js refuses in debug builds.
+    /// A failure here means oxc changed: check whether the empty-IR guard and
+    /// its entry in `docs/known-issues.md` are still needed.
+    #[test]
+    fn stray_semicolons_still_format_to_no_ir_upstream() {
+        let options = TsFormat::default();
+        let css = CssFormatOptions { variant: CssVariant::Scss, ..Options::new(&options, &js_options(&options)).css };
+
+        for text in [";", ";;", "\n  ;\n    "] {
+            let allocator = Allocator::default();
+            let session = FormatSession::with_services(&allocator, InputKind::PhysicalFile, SessionServices::default());
+            let ir = oxc_formatter_css::format_to_ir(&session, text, css, Some(CssEmbeddedIn::CssInJsTemplate)).expect("parses");
+
+            assert!(ir.ir.is_empty(), "{text:?}");
+        }
+
+        assert_eq!(dispatch("css", ";"), None);
     }
 
     /// oxc_formatter_css without the `unclosed_comment` guard. A failure here

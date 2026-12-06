@@ -26,6 +26,7 @@ pub mod observability;
 pub mod perf;
 pub mod perfectionist;
 pub mod quality;
+pub mod react_native;
 
 /// One piece of a structured replacement across a source range.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -209,6 +210,7 @@ pub fn registry() -> impl Iterator<Item = (&'static str, Factory)> {
         .chain(perf::RULES)
         .chain(perfectionist::RULES)
         .chain(quality::RULES)
+        .chain(react_native::RULES)
         .copied()
 }
 

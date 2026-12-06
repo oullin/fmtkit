@@ -75,6 +75,7 @@ fmtkit changes layout and applies safe lint fixes; it does not change behaviour 
 | Rule                                                                                                  | Use                                                                                                        |
 | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [`boundaries/restricted-calls`](docs/boundaries.md#translate-the-mobile-call-and-import-restrictions) | Restrict calls and module imports by file path, including component hooks and Hermes-incompatible methods. |
+| [`react-native/no-color-literals`](docs/react-native.md#colour-literals)                              | Report colour literals in React Native styles, with `allow` values and `exempt` paths.                     |
 
 ### What it leaves alone
 

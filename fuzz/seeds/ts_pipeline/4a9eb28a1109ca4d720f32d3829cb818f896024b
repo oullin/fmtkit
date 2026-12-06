@@ -1,0 +1,5 @@
+const stjsxyled = create({
+    stylEs: css`
+  ;
+    `,
+});static 

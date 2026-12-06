@@ -76,6 +76,8 @@ fmtkit changes layout and applies safe lint fixes; it does not change behaviour 
 | ----------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
 | [`boundaries/restricted-calls`](docs/boundaries.md#translate-the-mobile-call-and-import-restrictions) | Restrict calls and module imports by file path, including component hooks and Hermes-incompatible methods. |
 
+**Project graph:** an opt-in [`[graph]` pass](docs/graph.md) reads every script module of a whole-repository run at once and reports unused files, exports, types and enum members, unresolved imports, import and re-export cycles, and `package.json` dependencies that are unused, unlisted, or dev-only but imported from production code.
+
 ### What it leaves alone
 
 - Files ignored by `.gitignore`, `.ignore`, or `[files] exclude`, and anything under `.git`, `node_modules`, or `vendor`.
@@ -192,6 +194,9 @@ ignore = []                           # files lint skips (still formatted)
 eqeqeq = ["error", "always"]          # severity, or [severity, options...]
 "quality/no-object-parameters" = "warn"
 "unused-directive" = "warn"              # default "error"; "off" stops the reports
+
+[graph]
+enabled = false                       # the project-graph pass on --all runs; see docs/graph.md
 
 [complexity]
 cyclomatic = 15                       # 0 disables

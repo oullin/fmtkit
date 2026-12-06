@@ -62,6 +62,13 @@ Re-run the regression tests after every oxc or markup_fmt upgrade. `upstream_oxf
 - Expected: a syntax error, or output that a second run leaves unchanged.
 - fmtkit: `format_host` returns the `idempotency` error and leaves the document as written.
 
+### An unclosed comment in an indented CSS-in-JS template gains a line on every run
+
+- Input (`.ts`): ``"({s:css`/*`})"``. Any `css` or `styled.x` template that ends inside a `/*` comment behaves the same way when the template is indented.
+- Observed: the first run prints ``"({\n\ts: css`\n\t\t/*\n\t`,\n});\n"``, the second run prints ``"({\n\ts: css`\n\t\t/*\n\t\n\t`,\n});\n"``, and every further run adds one more `"\n\t"`. The comment runs to the end of the template, so it takes in the indentation that oxc_formatter put before the closing backtick, and the next run indents again after it.
+- Expected: output that a second run leaves unchanged.
+- fmtkit: the embedded-language dispatcher in `crates/ts/src/embed/dispatcher.rs` keeps a CSS template that ends inside a comment as written. `an_unclosed_comment_in_css_in_js_still_drifts_upstream` fails when oxc fixes this.
+
 ## oxc-css-parser
 
 ### A hyphen before a character that cannot start an identifier panics

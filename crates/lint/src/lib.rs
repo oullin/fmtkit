@@ -5,6 +5,7 @@
 //! [`type_aware`]).
 
 mod exempt;
+pub mod graph;
 mod oxc_bridge;
 pub mod rules;
 pub mod type_aware;

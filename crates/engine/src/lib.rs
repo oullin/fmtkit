@@ -4,6 +4,7 @@
 
 mod complexity;
 mod go_lane;
+mod graph_lane;
 mod io_read;
 mod progress;
 mod script_lane;
@@ -39,6 +40,8 @@ pub enum EngineError {
     Go(#[from] GoError),
     #[error(transparent)]
     TypeAware(#[from] TypeAwareError),
+    #[error(transparent)]
+    Graph(#[from] fmtkit_lint::graph::GraphError),
     #[error("worker pool: {0}")]
     Pool(String),
     #[error("{path}: unsupported file type")]
@@ -183,6 +186,7 @@ impl Session {
         };
 
         let Stores { cache, memory, .. } = &*stores;
+        let graph = graph_lane::prepare(config, &options.scope, &selected)?;
         let can_stream = !options.cache
             && options.mode == Mode::Check
             && !fmtkit_lint::has_type_aware_config(&config.lint)
@@ -190,7 +194,7 @@ impl Session {
             && options.scope.paths.is_empty();
 
         if can_stream {
-            return run_uncached_streaming(config, config_hash, options, cache, repository, &mut self.linter, progress, pool);
+            return run_uncached_streaming(config, config_hash, options, cache, repository, &mut self.linter, progress, pool, graph.as_ref());
         }
 
         let cache_warm = options.cache && cache.path().is_some_and(Path::exists);
@@ -233,6 +237,7 @@ impl Session {
         let orphans = if whole { stale_exemptions(&options.root, &config.lint) } else { Vec::new() };
         let mut files: Vec<FileOutcome> = scripts.into_iter().chain(go).chain(orphans).collect();
 
+        graph_lane::run(graph.as_ref(), &options.root, pool, &mut files);
         files.sort_unstable_by(|a, b| a.file.cmp(&b.file));
 
         let complexity = complexity::evaluate(&options.root, &config.complexity, &lanes, &discovery.files, &files);
@@ -363,6 +368,7 @@ fn run_uncached_streaming(
     session_linter: &mut Option<([u8; 32], Linter)>,
     progress: &Progress,
     pool: &rayon::ThreadPool,
+    graph: Option<&fmtkit_lint::graph::Graph>,
 ) -> Result<Report, EngineError> {
     let lanes = selected_lanes(&options.scope);
     let go_selected = lanes.contains(&Lane::Go);
@@ -607,6 +613,7 @@ fn run_uncached_streaming(
         files.extend(stale_exemptions(&options.root, &config.lint));
     }
 
+    graph_lane::run(graph, &options.root, pool, &mut files);
     files.sort_unstable_by(|a, b| a.file.cmp(&b.file));
 
     let vet = vet_out.unwrap_or_else(|| vet_for(config, options, cache, &discovery, &[], has_go_files));

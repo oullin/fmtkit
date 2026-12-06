@@ -476,3 +476,26 @@ fn no_cache_go_handles_native_and_fallback_files() {
     assert_eq!(fixture.read("spacing.go"), "package p\n\nfunc Gap(x int) int {\n\tif x > 0 {\n\t\treturn 1\n\t}\n\n\treturn 0\n}\n");
     assert_eq!(fixture.read("unformatted.go"), "package p\n\nfunc Bad(x int) int {\n\treturn x + 1\n}\n");
 }
+
+#[test]
+fn the_graph_pass_fails_whole_repository_runs() {
+    let config = "[graph]\nenabled = true\nentry = [\"main.ts\"]\n";
+    let fixture = Fixture::new(&[("fmtkit.toml", config), ("main.ts", "export default 1;\n"), ("orphan.ts", "export const orphan = 1;\n")]);
+
+    for args in [&["check", "--all"][..], &["check", "--all", "--no-cache"]] {
+        let output = fixture.run(args);
+
+        assert_exit(&output, 1);
+        assert!(text(&output).contains("graph/unused-file"), "{args:?}: {}", text(&output));
+    }
+
+    assert_exit(&fixture.run(&["check", "orphan.ts"]), 0);
+    assert_exit(&fixture.run(&["check", "--all", "--go"]), 0);
+
+    fixture.write("fmtkit.toml", "[graph]\nenabled = true\nentry = [\"src/[\"]\n");
+
+    let output = fixture.run(&["check", "--all"]);
+
+    assert_exit(&output, 2);
+    assert!(text(&output).contains("graph.entry"), "{}", text(&output));
+}

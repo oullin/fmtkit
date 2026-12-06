@@ -767,6 +767,7 @@ dependencies = [
  "oxc_span",
  "oxc_str",
  "oxc_syntax",
+ "rayon",
  "regress",
  "rustc-hash",
  "serde_json",

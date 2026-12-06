@@ -15,6 +15,7 @@
 	"rules": {
 		"boundaries/exported-class-count": "off",
 		"boundaries/barrel-only": "off",
+		"boundaries/restricted-calls": "off",
 		"boundaries/relative-module": "off",
 		"boundaries/reserved-internal-name": "off",
 		"boundaries/dynamic-property-access": "off",

@@ -2,76 +2,76 @@
   {
     "name": "framework-cache",
     "match": [
-      "@omniyat-collection/framework/cache"
+      "@acme-collection/framework/cache"
     ],
     "allow": [
       "packages/cache/**"
     ],
-    "message": "@omniyat-collection/framework/cache may be imported only by packages/cache"
+    "message": "@acme-collection/framework/cache may be imported only by packages/cache"
   },
   {
     "name": "framework-container",
     "match": [
-      "@omniyat-collection/framework/container"
+      "@acme-collection/framework/container"
     ],
     "allow": [
       "packages/container/**"
     ],
-    "message": "@omniyat-collection/framework/container may be imported only by packages/container"
+    "message": "@acme-collection/framework/container may be imported only by packages/container"
   },
   {
     "name": "framework-httpx",
     "match": [
-      "@omniyat-collection/framework/httpx"
+      "@acme-collection/framework/httpx"
     ],
     "except": [
-      "@omniyat-collection/framework/httpx/routing/navigator"
+      "@acme-collection/framework/httpx/routing/navigator"
     ],
     "allow": [
       "packages/http/**"
     ],
-    "message": "@omniyat-collection/framework/httpx may be imported only by packages/http"
+    "message": "@acme-collection/framework/httpx may be imported only by packages/http"
   },
   {
     "name": "framework-money",
     "match": [
-      "@omniyat-collection/framework/support/money"
+      "@acme-collection/framework/support/money"
     ],
     "allow": [
       "packages/kernel/src/money/money.ts"
     ],
-    "message": "@omniyat-collection/framework/support/money may be imported only by packages/kernel/src/money/money.ts"
+    "message": "@acme-collection/framework/support/money may be imported only by packages/kernel/src/money/money.ts"
   },
   {
     "name": "framework-navigator",
     "match": [
-      "@omniyat-collection/framework/httpx/routing/navigator"
+      "@acme-collection/framework/httpx/routing/navigator"
     ],
     "allow": [
       "packages/kernel/**"
     ],
-    "message": "@omniyat-collection/framework/httpx/routing/navigator may be imported only by packages/kernel"
+    "message": "@acme-collection/framework/httpx/routing/navigator may be imported only by packages/kernel"
   },
   {
     "name": "framework-phone",
     "match": [
-      "@omniyat-collection/framework/support/phone"
+      "@acme-collection/framework/support/phone"
     ],
     "allow": [
       "packages/auth/src/client/phone/**",
       "packages/testing-faker/src/**"
     ],
-    "message": "@omniyat-collection/framework/support/phone may be imported only by packages/auth/src/client/phone and packages/testing-faker"
+    "message": "@acme-collection/framework/support/phone may be imported only by packages/auth/src/client/phone and packages/testing-faker"
   },
   {
     "name": "framework-workflow",
     "match": [
-      "@omniyat-collection/framework/workflow"
+      "@acme-collection/framework/workflow"
     ],
     "allow": [
       "packages/workflow/**"
     ],
-    "message": "@omniyat-collection/framework/workflow may be imported only by packages/workflow"
+    "message": "@acme-collection/framework/workflow may be imported only by packages/workflow"
   },
   {
     "name": "better-result",
@@ -109,7 +109,7 @@
     "name": "twilio",
     "match": [
       "@twilio",
-      "@omniyat/twilio",
+      "@acme/twilio",
       "twilio"
     ],
     "allow": [
@@ -124,7 +124,7 @@
     "name": "twilio-persistence",
     "match": [
       "@db",
-      "@omniyat/database",
+      "@acme/database",
       "drizzle-orm"
     ],
     "allow": [

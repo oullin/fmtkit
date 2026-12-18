@@ -108,11 +108,11 @@ With `boundaries`, the `allow` list shrinks to the observability package, script
 ```toml
 [lint.rules]
 "boundaries/reserved-specifier" = ["error", { rules = [
-    { name = "failure-boundary", match = ["@observability", "@omniyat/observability"], allow = ["packages/*/src/edge/**"], message = "the failure boundary may be imported only by edge modules" },
+    { name = "failure-boundary", match = ["@observability", "@acme/observability"], allow = ["packages/*/src/edge/**"], message = "the failure boundary may be imported only by edge modules" },
 ] }]
 "observability/no-catch-outside-boundary" = ["error", { allow = [
     "packages/observability/**",
     "**/scripts/**",
     "**/*.test.ts",
-], boundaries = { modules = ["@observability", "@omniyat/observability"], names = ["FailureBoundary"] } }]
+], boundaries = { modules = ["@observability", "@acme/observability"], names = ["FailureBoundary"] } }]
 ```

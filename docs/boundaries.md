@@ -1,6 +1,6 @@
 # TypeScript boundary rules
 
-The native `boundaries/*` rules port the single-file checks from Omniyat's `oc verify boundaries`, and from the Collections domain checks that `oc verify` runs as a plugin. All rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
+The native `boundaries/*` rules port single-file checks from an in-house `verify boundaries` command and the domain checks it runs as a plugin. All rules are off in the bundled policy. Enable them under `[lint.rules]` in `fmtkit.toml`.
 
 ## Rules
 
@@ -218,18 +218,18 @@ ignore = [
 	"packages/primitives/src/redacted.ts",
 ] }]
 "boundaries/reserved-specifier" = ["error", { rules = [
-	{ name = "framework-cache", match = ["@omniyat-collection/framework/cache"], allow = ["packages/cache/**"], message = "@omniyat-collection/framework/cache may be imported only by packages/cache" },
-	{ name = "framework-container", match = ["@omniyat-collection/framework/container"], allow = ["packages/container/**"], message = "@omniyat-collection/framework/container may be imported only by packages/container" },
-	{ name = "framework-httpx", match = ["@omniyat-collection/framework/httpx"], except = ["@omniyat-collection/framework/httpx/routing/navigator"], allow = ["packages/http/**"], message = "@omniyat-collection/framework/httpx may be imported only by packages/http" },
-	{ name = "framework-money", match = ["@omniyat-collection/framework/support/money"], allow = ["packages/kernel/src/money/money.ts"], message = "@omniyat-collection/framework/support/money may be imported only by packages/kernel/src/money/money.ts" },
-	{ name = "framework-navigator", match = ["@omniyat-collection/framework/httpx/routing/navigator"], allow = ["packages/kernel/**"], message = "@omniyat-collection/framework/httpx/routing/navigator may be imported only by packages/kernel" },
-	{ name = "framework-phone", match = ["@omniyat-collection/framework/support/phone"], allow = ["packages/auth/src/client/phone/**", "packages/testing-faker/src/**"], message = "@omniyat-collection/framework/support/phone may be imported only by packages/auth/src/client/phone and packages/testing-faker" },
-	{ name = "framework-workflow", match = ["@omniyat-collection/framework/workflow"], allow = ["packages/workflow/**"], message = "@omniyat-collection/framework/workflow may be imported only by packages/workflow" },
+	{ name = "framework-cache", match = ["@acme-collection/framework/cache"], allow = ["packages/cache/**"], message = "@acme-collection/framework/cache may be imported only by packages/cache" },
+	{ name = "framework-container", match = ["@acme-collection/framework/container"], allow = ["packages/container/**"], message = "@acme-collection/framework/container may be imported only by packages/container" },
+	{ name = "framework-httpx", match = ["@acme-collection/framework/httpx"], except = ["@acme-collection/framework/httpx/routing/navigator"], allow = ["packages/http/**"], message = "@acme-collection/framework/httpx may be imported only by packages/http" },
+	{ name = "framework-money", match = ["@acme-collection/framework/support/money"], allow = ["packages/kernel/src/money/money.ts"], message = "@acme-collection/framework/support/money may be imported only by packages/kernel/src/money/money.ts" },
+	{ name = "framework-navigator", match = ["@acme-collection/framework/httpx/routing/navigator"], allow = ["packages/kernel/**"], message = "@acme-collection/framework/httpx/routing/navigator may be imported only by packages/kernel" },
+	{ name = "framework-phone", match = ["@acme-collection/framework/support/phone"], allow = ["packages/auth/src/client/phone/**", "packages/testing-faker/src/**"], message = "@acme-collection/framework/support/phone may be imported only by packages/auth/src/client/phone and packages/testing-faker" },
+	{ name = "framework-workflow", match = ["@acme-collection/framework/workflow"], allow = ["packages/workflow/**"], message = "@acme-collection/framework/workflow may be imported only by packages/workflow" },
 	{ name = "better-result", match = ["better-result"], allow = ["packages/primitives/src/result.ts"], message = "better-result may be imported only by packages/primitives/src/result.ts" },
 	{ name = "effect", match = ["effect", "@effect"], allow = ["packages/primitives/src/effect/**"], message = "effect may be imported only under packages/primitives/src/effect/" },
 	{ name = "ai-sdk", match = ["ai", "@ai-sdk"], allow = ["packages/assistant/**"], message = "the AI SDK may be imported only by packages/assistant/" },
-	{ name = "twilio", match = ["@twilio", "@omniyat/twilio", "twilio"], allow = ["packages/twilio/**", "packages/providers/**", "**/*.test.ts", "**/*.test.tsx"], message = "Twilio implementations may be imported only by provider composition" },
-	{ name = "twilio-persistence", match = ["@db", "@omniyat/database", "drizzle-orm"], allow = ["**", "!packages/twilio/**", "**/*.test.ts", "**/*.test.tsx"], message = "Twilio adapters must emit consumer-owned results instead of accessing persistence" },
+	{ name = "twilio", match = ["@twilio", "@acme/twilio", "twilio"], allow = ["packages/twilio/**", "packages/providers/**", "**/*.test.ts", "**/*.test.tsx"], message = "Twilio implementations may be imported only by provider composition" },
+	{ name = "twilio-persistence", match = ["@db", "@acme/database", "drizzle-orm"], allow = ["**", "!packages/twilio/**", "**/*.test.ts", "**/*.test.tsx"], message = "Twilio adapters must emit consumer-owned results instead of accessing persistence" },
 ] }]
 ```
 
@@ -257,8 +257,8 @@ The `contracts-segment` and `route-literal` rules port Collections' `domain-boun
 		# Its contracts folder reads contracts; it declares no wire contract.
 		"!packages/workspace/src/**",
 	],
-	modules = ["@kernel", "@omniyat/kernel", "@primitives", "@omniyat/primitives", "@omniyat-collection/*", "@framework-*", "zod"],
-	tests = ["node:*", "vitest", "yaml", "@testing", "@omniyat/testing", "#fixtures", "#handover/fixtures", "#identity/fixtures", "#living/fixtures", "#portfolio/fixtures", "#post-handover/fixtures", "#pre-handover/fixtures"],
+	modules = ["@kernel", "@acme/kernel", "@primitives", "@acme/primitives", "@acme-collection/*", "@framework-*", "zod"],
+	tests = ["node:*", "vitest", "yaml", "@testing", "@acme/testing", "#fixtures", "#handover/fixtures", "#identity/fixtures", "#living/fixtures", "#portfolio/fixtures", "#post-handover/fixtures", "#pre-handover/fixtures"],
 	message = "a contracts segment may import only sibling contracts, kernel, primitives, Framework and zod",
 }]
 "boundaries/route-literal" = ["error", {
@@ -278,7 +278,7 @@ The `contracts-segment` and `route-literal` rules port Collections' `domain-boun
 		# Better Auth's manifest names an external namespace.
 		"identity/auth/src/engine/routes/**",
 		"packages/workspace/src/boundaries/**",
-		# Mailpit's REST surface is not an Omniyat route.
+		# Mailpit's REST surface is not an application route.
 		"apps/api/scripts/proof/**",
 		"identity/auth/src/core/email/mailpit.ts",
 		"packages/testing/src/fakes/mailpit-email-provider.ts",

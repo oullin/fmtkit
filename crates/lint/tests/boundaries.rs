@@ -286,13 +286,13 @@ fn specifier_options() -> Value {
 #[test]
 fn reference_specifiers_reserve_each_module_for_its_files() {
     let cases = [
-        ("framework-cache", "packages/cache/src/index.ts", "@omniyat-collection/framework/cache/memory"),
-        ("framework-container", "packages/container/src/application.ts", "@omniyat-collection/framework/container"),
-        ("framework-httpx", "packages/http/src/index.ts", "@omniyat-collection/framework/httpx/response"),
-        ("framework-money", "packages/kernel/src/money/money.ts", "@omniyat-collection/framework/support/money"),
-        ("framework-navigator", "packages/kernel/src/routes/route.ts", "@omniyat-collection/framework/httpx/routing/navigator"),
-        ("framework-phone", "packages/auth/src/client/phone/international-phone-number.ts", "@omniyat-collection/framework/support/phone/mobile"),
-        ("framework-workflow", "packages/workflow/src/state-definition.ts", "@omniyat-collection/framework/workflow"),
+        ("framework-cache", "packages/cache/src/index.ts", "@acme-collection/framework/cache/memory"),
+        ("framework-container", "packages/container/src/application.ts", "@acme-collection/framework/container"),
+        ("framework-httpx", "packages/http/src/index.ts", "@acme-collection/framework/httpx/response"),
+        ("framework-money", "packages/kernel/src/money/money.ts", "@acme-collection/framework/support/money"),
+        ("framework-navigator", "packages/kernel/src/routes/route.ts", "@acme-collection/framework/httpx/routing/navigator"),
+        ("framework-phone", "packages/auth/src/client/phone/international-phone-number.ts", "@acme-collection/framework/support/phone/mobile"),
+        ("framework-workflow", "packages/workflow/src/state-definition.ts", "@acme-collection/framework/workflow"),
         ("better-result", "packages/primitives/src/result.ts", "better-result"),
         ("effect", "packages/primitives/src/effect/interop.ts", "effect/Effect"),
         ("ai-sdk", "packages/assistant/src/model/cloudflare-gateway.ts", "@ai-sdk/openai"),
@@ -328,12 +328,12 @@ fn specifier_exceptions_lookalikes_and_ordered_allow_paths() {
         ("apps/api/src/service.ts", "ai", Some("ai-sdk")),
         ("apps/api/src/service.ts", "@ai-sdk/provider-utils", Some("ai-sdk")),
         ("apps/api/src/service.ts", "@effect/platform", Some("effect")),
-        ("packages/kernel/src/routes/route.ts", "@omniyat-collection/framework/httpx/routing/navigator", None),
-        ("packages/kernel/src/routes/route.ts", "@omniyat-collection/framework/httpx/routing/navigator/child", None),
-        ("packages/testing-faker/src/faker.ts", "@omniyat-collection/framework/support/phone", None),
-        ("packages/testing-faker/src/faker.test.ts", "@omniyat-collection/framework/support/phone", None),
-        ("packages/auth/src/otp/service.ts", "@omniyat/twilio", Some("twilio")),
-        ("packages/notifications/src/messaging/dispatch.ts", "@omniyat/twilio", Some("twilio")),
+        ("packages/kernel/src/routes/route.ts", "@acme-collection/framework/httpx/routing/navigator", None),
+        ("packages/kernel/src/routes/route.ts", "@acme-collection/framework/httpx/routing/navigator/child", None),
+        ("packages/testing-faker/src/faker.ts", "@acme-collection/framework/support/phone", None),
+        ("packages/testing-faker/src/faker.test.ts", "@acme-collection/framework/support/phone", None),
+        ("packages/auth/src/otp/service.ts", "@acme/twilio", Some("twilio")),
+        ("packages/notifications/src/messaging/dispatch.ts", "@acme/twilio", Some("twilio")),
         ("packages/auth/src/otp/service.test.ts", "twilio", None),
         ("packages/twilio/src/callback.ts", "@db", Some("twilio-persistence")),
         ("packages/twilio/src/callback.test.ts", "drizzle-orm", None),
@@ -480,7 +480,7 @@ const ROUTES: &str = "route path string literals are forbidden; reference the ro
 fn contracts_options() -> Value {
     json!({
         "segments": ["packages/*/src/**/contracts/**", "connector/src/**/contracts/**", "!packages/workspace/src/contracts/**"],
-        "modules": ["@kernel", "@primitives", "@omniyat-collection/*", "zod"],
+        "modules": ["@kernel", "@primitives", "@acme-collection/*", "zod"],
         "tests": ["node:*", "vitest", "@testing", "#fixtures"],
     })
 }
@@ -490,7 +490,7 @@ fn contracts_segments_import_only_contracts_and_allowed_modules() {
     let code = "\
 import { Money } from '@kernel/money';
 import { z } from 'zod';
-import { Parse } from '@omniyat-collection/framework/support/parse';
+import { Parse } from '@acme-collection/framework/support/parse';
 import { Wire } from '@living/contracts';
 import { Own } from '#connector/core/contracts';
 import { Root } from '#contracts';

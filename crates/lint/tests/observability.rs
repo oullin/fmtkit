@@ -529,13 +529,13 @@ fn boundary_translation_accepts_only_a_single_return_of_the_caught_value() {
 
 #[test]
 fn boundary_imports_admit_a_file() {
-    let options = [json!({ "boundaries": { "modules": ["@observability", "@omniyat/observability"], "names": ["FailureBoundary"] } })];
+    let options = [json!({ "boundaries": { "modules": ["@observability", "@acme/observability"], "names": ["FailureBoundary"] } })];
     let catches = "try {} catch {}\nrequest.catch(handler);";
 
     for import in [
         "import { FailureBoundary } from '@observability';",
         "import { FailureBoundary as Boundary } from '@observability';",
-        "import { FailureBoundary } from '@omniyat/observability';",
+        "import { FailureBoundary } from '@acme/observability';",
         "import { other, FailureBoundary } from \"@observability\";",
         "import Default, { FailureBoundary } from '@observability';",
         "import { type Other, FailureBoundary } from '@observability';",

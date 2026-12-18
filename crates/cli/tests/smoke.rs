@@ -229,6 +229,145 @@ fn exemptions_drop_one_rule_per_file_and_report_stale_paths() {
     assert!(!text(&scoped).contains("spec/gone.ts"), "{}", text(&scoped));
 }
 
+const LATE: &str = "export async function late(): Promise<number> {\n\treturn 1;\n}\n";
+
+/// A repository with its configuration and exemptions file in `dir` (`""`
+/// for the root), whose patterns are all anchored at the repository root.
+fn configured_in(dir: &str) -> Fixture {
+    let config = format!("{dir}fmtkit.toml");
+    let exempt = format!("{dir}lint-exempt.toml");
+
+    Fixture::new(&[
+        (&config, "[files]\nexclude = [\"/generated/\"]\n\n[lint]\nexemptions = \"lint-exempt.toml\"\nignore = [\"/legacy/\"]\n"),
+        (
+            &exempt,
+            "[[exempt]]\nrule = \"eslint/require-await\"\nreason = \"Keeps the Promise contract.\"\npaths = [\"/local.ts\", \"/spec/a.test.ts\", \"/spec/gone.ts\"]\n",
+        ),
+        ("local.ts", LATE),
+        ("other.ts", LATE),
+        ("spec/a.test.ts", LATE),
+        ("spec/b.ts", LATE),
+        ("generated/g.ts", "export  const g = 1\n"),
+        ("legacy/l.ts", LATE),
+        ("spec/generated/g.ts", LATE),
+        ("spec/legacy/l.ts", LATE),
+    ])
+}
+
+/// `check --all` in `fixture`, from `dir` under its root, with `extra` args.
+fn check_all_from(fixture: &Fixture, dir: &str, extra: &[&str]) -> std::process::Output {
+    let args = [&["check", "--all", "--format", "agent"], extra].concat();
+
+    fixture.command(&args).current_dir(fixture.path().join(dir)).output().unwrap()
+}
+
+/// The configuration means the same wherever it is: `--config` names it from
+/// any directory, `[lint] exemptions` is found beside it, and every pattern
+/// is anchored at the repository root, not at the file or the caller.
+#[test]
+fn a_configuration_anywhere_reports_what_one_at_the_root_does() {
+    let at_root = configured_in("");
+    let expected = check_all_from(&at_root, "", &[]);
+    let report = text(&expected);
+    let lines = |file: &str| report.lines().filter(|line| line.starts_with(file)).map(str::to_owned).collect::<Vec<_>>();
+
+    assert_exit(&expected, 1);
+
+    for file in ["other.ts", "spec/b.ts", "spec/generated/g.ts", "spec/legacy/l.ts"] {
+        assert!(lines(file).iter().any(|line| line.contains("require-await")), "{file} is reported:\n{report}");
+    }
+
+    for file in ["local.ts", "spec/a.test.ts", "generated/", "legacy/"] {
+        assert!(lines(file).is_empty(), "{file} is exempt, excluded or ignored:\n{report}");
+    }
+
+    assert!(lines("spec/gone.ts").iter().any(|line| line.contains("lint/exempt")), "{report}");
+
+    let elsewhere = configured_in("config/tools/");
+    let runs = [
+        (&at_root, "spec", vec![]),
+        (&elsewhere, "", vec!["--config", "config/tools/fmtkit.toml"]),
+        (&elsewhere, "spec", vec!["--config", "../config/tools/fmtkit.toml"]),
+        (&elsewhere, "config/tools", vec!["--config", "fmtkit.toml"]),
+    ];
+
+    for (fixture, dir, extra) in runs {
+        let output = check_all_from(fixture, dir, &extra);
+
+        assert_exit(&output, 1);
+        assert_eq!(text(&output), report, "from {dir:?} with {extra:?}");
+    }
+}
+
+/// `[lint] tsrs` is relative to the repository root wherever the
+/// configuration is; the not-executable diagnostic names the path it tried.
+#[test]
+fn the_tsrs_path_counts_from_the_repository_root() {
+    const CONFIG: &str = "[lint]\ntype_aware = \"nkzw\"\ntsrs = \"tools/tsrs\"\n";
+
+    for (config, dir, extra) in [
+        ("fmtkit.toml", "", vec![]),
+        ("fmtkit.toml", "spec", vec![]),
+        ("config/tools/fmtkit.toml", "", vec!["--config", "config/tools/fmtkit.toml"]),
+        ("config/tools/fmtkit.toml", "spec", vec!["--config", "../config/tools/fmtkit.toml"]),
+    ] {
+        let fixture = Fixture::new(&[(config, CONFIG), ("spec/a.ts", "export const a = 1;\n")]);
+        let root = fixture.path().canonicalize().unwrap();
+        let output = check_all_from(&fixture, dir, &extra);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+
+        assert_exit(&output, 2);
+        assert!(stderr.contains(&format!("[lint] tsrs names {}, which", root.join("tools/tsrs").display())), "{config} from {dir:?}:\n{stderr}");
+    }
+}
+
+/// `--config` wins over `FMTKIT_CONFIG`, which wins over the root file.
+#[test]
+fn the_config_flag_wins_over_the_environment_and_the_root() {
+    const STRICT: &str = "[lint.rules]\n\"typescript/no-explicit-any\" = \"error\"\n";
+    const LAX: &str = "[lint.rules]\n\"typescript/no-explicit-any\" = \"off\"\n";
+
+    let fixture = Fixture::new(&[("fmtkit.toml", STRICT), ("ci/env.toml", LAX), ("ci/flag.toml", STRICT), ("local.ts", "export const anything: any = 1;\n")]);
+    let run = |env: Option<&str>, flag: &[&str]| {
+        let mut command = fixture.command(&[&["check", "--all"], flag].concat());
+
+        if let Some(env) = env {
+            command.env("FMTKIT_CONFIG", env);
+        }
+
+        command.output().unwrap()
+    };
+
+    assert_exit(&run(None, &[]), 1);
+    assert_exit(&run(Some("ci/env.toml"), &[]), 0);
+    assert_exit(&run(Some("ci/env.toml"), &["--config", "ci/flag.toml"]), 1);
+    assert_exit(&run(None, &["--config", "ci/env.toml"]), 0);
+
+    let missing = run(None, &["--config", "ci/gone.toml"]);
+
+    assert_exit(&missing, 2);
+    assert!(text(&missing).contains("ci/gone.toml"), "{}", text(&missing));
+}
+
+#[test]
+fn the_config_flag_applies_to_stdin() {
+    let fixture = Fixture::new(&[("config/tools/fmtkit.toml", "[ts.format]\nsemi = false\n")]);
+    let mut child = fixture
+        .command(&["format", "--config", "../config/tools/fmtkit.toml", "--stdin-filepath", "x.ts"])
+        .current_dir(fixture.path().join("config"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    std::io::Write::write_all(&mut child.stdin.take().unwrap(), b"const a = 1;\n").unwrap();
+
+    let output = child.wait_with_output().unwrap();
+
+    assert_exit(&output, 0);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "const a = 1\n");
+}
+
 #[test]
 fn exempting_a_rule_that_is_off_is_a_usage_error() {
     let fixture = Fixture::new(&[

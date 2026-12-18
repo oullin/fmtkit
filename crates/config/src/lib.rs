@@ -1,8 +1,9 @@
 //! The `fmtkit.toml` schema.
 //!
-//! fmtkit reads exactly one configuration file: `fmtkit.toml` at the repository
-//! root, or the file `FMTKIT_CONFIG` names. Every field has a default, so an
-//! absent file is a valid configuration. Unknown keys are an error.
+//! fmtkit reads exactly one configuration file: the file `--config` names, else
+//! the one `FMTKIT_CONFIG` names, else `fmtkit.toml` at the repository root.
+//! Every field has a default, so an absent file is a valid configuration.
+//! Unknown keys are an error.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 /// The file name looked up at the repository root.
 pub const FILE_NAME: &str = "fmtkit.toml";
 
-/// Names a configuration file that replaces `<root>/fmtkit.toml`.
+/// Names a configuration file that replaces `<root>/fmtkit.toml`; `--config`
+/// wins over it.
 pub const CONFIG_ENV: &str = "FMTKIT_CONFIG";
 
 /// Caps the worker count when `--jobs` is not given.
@@ -380,15 +382,21 @@ impl Config {
         Ok(config)
     }
 
-    /// Load `FMTKIT_CONFIG` if set, else `<root>/fmtkit.toml` if it exists, else
-    /// the defaults.
-    pub fn load(root: &Path) -> Result<Loaded, ConfigError> {
-        let explicit = env::var_os(CONFIG_ENV).filter(|v| !v.is_empty()).map(PathBuf::from);
+    /// Load the file `flag` names (`--config`), else the one `FMTKIT_CONFIG`
+    /// names, else `<root>/fmtkit.toml` if it exists, else the defaults. A
+    /// relative path is resolved against `root`.
+    ///
+    /// Only `[lint] exemptions` depends on where the file is: it is relative
+    /// to the file's directory. Every other path and pattern in the file is
+    /// relative to `root`.
+    pub fn load(root: &Path, flag: Option<&Path>) -> Result<Loaded, ConfigError> {
+        let explicit = flag.map(Path::to_path_buf).or_else(|| env::var_os(CONFIG_ENV).filter(|v| !v.is_empty()).map(PathBuf::from));
 
         Self::load_from(root, explicit.as_deref())
     }
 
-    /// [`Config::load`] with the override passed in rather than read from the environment.
+    /// [`Config::load`] with the chosen file passed in rather than read from
+    /// the flag and the environment.
     pub fn load_from(root: &Path, explicit: Option<&Path>) -> Result<Loaded, ConfigError> {
         let path = match explicit {
             Some(path) if path.is_relative() => root.join(path),
@@ -658,6 +666,30 @@ reason = "later"
         let loaded = Config::load_from(dir.path(), Some(Path::new("custom.toml"))).unwrap();
 
         assert_eq!(loaded.config.jobs, 2);
+    }
+
+    #[test]
+    fn reads_the_root_file_unless_another_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+
+        fs::write(dir.path().join(FILE_NAME), "jobs = 2").unwrap();
+        fs::create_dir_all(dir.path().join("config/tools")).unwrap();
+        fs::write(dir.path().join("config/tools/fmtkit.toml"), "jobs = 3").unwrap();
+
+        let loaded = Config::load_from(dir.path(), None).unwrap();
+
+        assert_eq!(loaded.path, Some(dir.path().join(FILE_NAME)), "a file elsewhere is read only when named");
+        assert_eq!(loaded.config.jobs, 2);
+
+        let named = dir.path().join("config/tools/fmtkit.toml");
+        let loaded = Config::load(dir.path(), Some(&named)).unwrap();
+
+        assert_eq!(loaded.path, Some(named));
+        assert_eq!(loaded.config.jobs, 3);
+
+        let loaded = Config::load(dir.path(), Some(Path::new("config/tools/fmtkit.toml"))).unwrap();
+
+        assert_eq!(loaded.config.jobs, 3, "a relative path is resolved against the root");
     }
 
     const ENTRY: &str = "rule = \"eslint/require-await\"\nreason = \"Keeps the Promise contract.\"\npaths = [\"**/*.test.ts\", \"src/a.ts\"]\n";

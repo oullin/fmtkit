@@ -189,6 +189,18 @@ fn a_relative_configuration_path_counts_from_the_root_of_the_call() {
 }
 
 #[test]
+fn the_config_flag_counts_from_the_callers_directory() {
+    let fixture = Fixture::new(&[("sub/app.ts", UNFORMATTED), ("config/tools/fmtkit.toml", "[files]\nexclude = [\"sub/app.ts\"]\n")]);
+    let server = Server::start(&fixture);
+    let excluded = fixture.command(&["check", "--config", "../config/tools/fmtkit.toml"]).current_dir(fixture.path().join("sub")).output().unwrap();
+
+    assert_exit(&excluded, 0);
+    assert!(server.next().contains("answered"), "the server answers a call that names its configuration");
+
+    assert_exit(&fixture.run(&["check"]), 1);
+}
+
+#[test]
 fn one_server_answers_every_work_tree_of_its_repository() {
     let fixture = Fixture::new(&[("app.ts", "export const app = 1;\n")]);
 

@@ -44,24 +44,24 @@ fmtkit 2.0 needs its helper. When it cannot find a compatible `fmtkit-go-helper`
 
 2.0 has two commands. `format` writes and reports. `check` only reports. Each one covers every lane, lint, complexity, and `go vet`.
 
-| 0.x                                        | 2.0                                       | Notes                                                    |
-| ------------------------------------------ | ----------------------------------------- | -------------------------------------------------------- |
-| `fmtkit format [paths]`                    | `fmtkit format [paths]`                   | Same scope: changed files.                               |
-| `fmtkit format --go` or `--ts`             | `fmtkit format --go` or `--ts`            | The two flags can no longer be combined.                 |
-| `fmtkit format-all`                        | `fmtkit format --all`                     |                                                          |
-| `fmtkit ts [paths]`                        | `fmtkit format --ts --all [paths]`        |                                                          |
-| `fmtkit lint [paths]`                      | `fmtkit check --ts --all [paths]`         | Also reports formatting. There is no lint-only mode.     |
-| `fmtkit check [paths]`                     | `fmtkit check --go --all [paths]`         | 0.x `check` was Go only and covered every file.          |
-| `fmtkit complexity [--go\|--ts] [paths]`   | `fmtkit check --all [--go\|--ts] [paths]` | There is no complexity-only mode.                        |
-| `fmtkit go check` or `fmtkit-go check`     | `fmtkit check --go --all`                 |                                                          |
-| `fmtkit go format` or `fmtkit-go format`   | `fmtkit format --go --all`                |                                                          |
-| `fmtkit go sources` or `fmtkit-go sources` | None                                      | Retired.                                                 |
-| `fmtkit --version` or `fmtkit -version`    | `fmtkit version`                          | `--version` is now a usage error with exit code 2.       |
-| `--config <file>`                          | `FMTKIT_CONFIG=<file>`                    | A relative path is resolved against the repository root. |
-| `--cwd <dir>`                              | None                                      | Run fmtkit from inside the repository instead.           |
-| `--jobs <n>`, `FMTKIT_JOBS`                | `--jobs <n>`, `FMTKIT_JOBS`               | 0 still means one worker per CPU.                        |
-| `--format text\|json\|agent`               | `--format text\|json\|agent`              | The JSON and agent shapes changed.                       |
-| `--quiet`                                  | `--quiet`                                 |                                                          |
+| 0.x                                        | 2.0                                                    | Notes                                                                                    |
+| ------------------------------------------ | ------------------------------------------------------ | ---------------------------------------------------------------------------------------- |
+| `fmtkit format [paths]`                    | `fmtkit format [paths]`                                | Same scope: changed files.                                                               |
+| `fmtkit format --go` or `--ts`             | `fmtkit format --go` or `--ts`                         | The two flags can no longer be combined.                                                 |
+| `fmtkit format-all`                        | `fmtkit format --all`                                  |                                                                                          |
+| `fmtkit ts [paths]`                        | `fmtkit format --ts --all [paths]`                     |                                                                                          |
+| `fmtkit lint [paths]`                      | `fmtkit check --ts --all [paths]`                      | Also reports formatting. There is no lint-only mode.                                     |
+| `fmtkit check [paths]`                     | `fmtkit check --go --all [paths]`                      | 0.x `check` was Go only and covered every file.                                          |
+| `fmtkit complexity [--go\|--ts] [paths]`   | `fmtkit check --all [--go\|--ts] [paths]`              | There is no complexity-only mode.                                                        |
+| `fmtkit go check` or `fmtkit-go check`     | `fmtkit check --go --all`                              |                                                                                          |
+| `fmtkit go format` or `fmtkit-go format`   | `fmtkit format --go --all`                             |                                                                                          |
+| `fmtkit go sources` or `fmtkit-go sources` | None                                                   | Retired.                                                                                 |
+| `fmtkit --version` or `fmtkit -version`    | `fmtkit version`                                       | `--version` is now a usage error with exit code 2.                                       |
+| `--config <file>`                          | `FMTKIT_CONFIG=<file>`, or `--config <file>` from 2.10 | `FMTKIT_CONFIG` is relative to the repository root; `--config` to the current directory. |
+| `--cwd <dir>`                              | None                                                   | Run fmtkit from inside the repository instead.                                           |
+| `--jobs <n>`, `FMTKIT_JOBS`                | `--jobs <n>`, `FMTKIT_JOBS`                            | 0 still means one worker per CPU.                                                        |
+| `--format text\|json\|agent`               | `--format text\|json\|agent`                           | The JSON and agent shapes changed.                                                       |
+| `--quiet`                                  | `--quiet`                                              |                                                                                          |
 
 ### Scope
 
@@ -73,7 +73,7 @@ Three scope rules changed. They decide which files a CI job actually checks.
 
 ## Configuration mapping
 
-2.0 reads one file: `fmtkit.toml` at the repository root. 0.x looked for `config.yml` in the working directory. An unknown key in `fmtkit.toml` is an error, so a mistranslated key fails loudly.
+2.0 reads one file: `fmtkit.toml` at the repository root, unless `FMTKIT_CONFIG` (or, from 2.10, `--config`) names another; see [Configuration](../README.md#configuration). 0.x looked for `config.yml` in the working directory. An unknown key in `fmtkit.toml` is an error, so a mistranslated key fails loudly.
 
 ### From `config.yml`
 

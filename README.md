@@ -98,18 +98,19 @@ fmtkit changes layout and applies safe lint fixes; it does not change behaviour 
 
 `format` and `check` share these flags:
 
-| Flag                      | Meaning                                                                                 |
-| ------------------------- | --------------------------------------------------------------------------------------- |
-| `[PATHS]...`              | Cover these files or directories, changed or not.                                       |
-| `--all`                   | Cover every tracked and untracked, non-ignored file.                                    |
-| `--go` / `--ts`           | Run only one lane (`--ts` includes Vue, HTML, Markdown).                                |
-| `-j`, `--jobs <N>`        | Worker threads, and the build processes `go vet` may start in all; 0 means one per CPU. |
-| `--no-cache`              | Skip the cache.                                                                         |
-| `--format <FORMAT>`       | `text` (default), `json`, or `agent`.                                                   |
-| `-q`, `--quiet`           | Print only findings and the summary.                                                    |
-| `--color <WHEN>`          | `auto` (default), `always`, or `never`.                                                 |
-| `--stdin-filepath <PATH>` | Format stdin as if it were at `PATH`, for editors.                                      |
-| `--resolve-imports`       | Let goimports add and remove imports (slow).                                            |
+| Flag                      | Meaning                                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `[PATHS]...`              | Cover these files or directories, changed or not.                                                     |
+| `--all`                   | Cover every tracked and untracked, non-ignored file.                                                  |
+| `--go` / `--ts`           | Run only one lane (`--ts` includes Vue, HTML, Markdown).                                              |
+| `--config <FILE>`         | Read this configuration file, relative to the current directory. See [Configuration](#configuration). |
+| `-j`, `--jobs <N>`        | Worker threads, and the build processes `go vet` may start in all; 0 means one per CPU.               |
+| `--no-cache`              | Skip the cache.                                                                                       |
+| `--format <FORMAT>`       | `text` (default), `json`, or `agent`.                                                                 |
+| `-q`, `--quiet`           | Print only findings and the summary.                                                                  |
+| `--color <WHEN>`          | `auto` (default), `always`, or `never`.                                                               |
+| `--stdin-filepath <PATH>` | Format stdin as if it were at `PATH`, for editors.                                                    |
+| `--resolve-imports`       | Let goimports add and remove imports (slow).                                                          |
 
 Outside Git, the root is the current directory and the default scope is every non-ignored file. A path outside the root is a usage error; a missing path fails the run.
 
@@ -123,7 +124,7 @@ printf 'const a = {b:1}\n' | fmtkit format --stdin-filepath web/x.ts
 
 | Variable           | Effect                                                     |
 | ------------------ | ---------------------------------------------------------- |
-| `FMTKIT_CONFIG`    | Config file path, relative to the root.                    |
+| `FMTKIT_CONFIG`    | Config file path, relative to the root; `--config` wins.   |
 | `FMTKIT_JOBS`      | Worker threads when `--jobs` is not given.                 |
 | `FMTKIT_CACHE_DIR` | Cache directory (default: the OS cache dir + `fmtkit/v2`). |
 | `FMTKIT_GO_HELPER` | Path of `fmtkit-go-helper`.                                |
@@ -153,7 +154,17 @@ fmtkit serve --idle 30m   # stop after half an hour without a call
 
 ## Configuration
 
-fmtkit reads `fmtkit.toml` at the repository root (or `FMTKIT_CONFIG`). Every key is optional; unknown keys are errors. These are the defaults:
+fmtkit reads one configuration file, the first of:
+
+1. the file `--config` names, relative to the current directory;
+2. the file `FMTKIT_CONFIG` names, relative to the repository root;
+3. `fmtkit.toml` at the repository root.
+
+So the file can live anywhere, such as `config/tools/fmtkit.toml`, as long as whatever runs fmtkit names it: a script or task runner passes `--config`, and a shell or editor can export `FMTKIT_CONFIG`. `--config` needs fmtkit 2.10 or later.
+
+Only `[lint] exemptions` depends on where the file is: it is relative to the file's directory. Everything else is relative to the repository root wherever the file is: `[files] exclude`, `[lint] ignore`, `[lint] tsrs`, `[[lint.exempt]]` and `[[exempt]]` `paths`, the `[graph]` globs and the `complexity.allow` keys. Move `fmtkit.toml` and its exemptions file together and neither needs editing.
+
+Every key is optional; unknown keys are errors. These are the defaults:
 
 ```toml
 jobs = 0                              # 0 = one worker per CPU; also caps the build processes go vet starts
@@ -216,7 +227,7 @@ Type-aware rules (oxc's tsgolint rules, such as `typescript/no-floating-promises
 
 ## Lint exemptions
 
-An exemption turns one rule off for the files its patterns match; every other rule still applies to those files. It replaces a disable comment above each finding when a rule does not fit a whole set of files. List the entries in a file named by `[lint] exemptions`, resolved relative to the directory of the configuration file:
+An exemption turns one rule off for the files its patterns match; every other rule still applies to those files. It replaces a disable comment above each finding when a rule does not fit a whole set of files. List the entries in a file named by `[lint] exemptions`, resolved relative to the directory of the configuration file. fmtkit never looks for an exemptions file it is not named, so keep it beside `fmtkit.toml` wherever that is:
 
 ```toml
 # fmtkit.toml
@@ -235,7 +246,7 @@ paths = ["**/*.test.ts", "e2e/**", "apps/api/src/worker/fetch.ts"]
 The same entries may also be written inline as `[[lint.exempt]]` in `fmtkit.toml`; both lists apply.
 
 - `rule` is a rule name as `[lint.rules]` accepts it, for oxlint rules and fmtkit's own rules alike. `reason` and `paths` are required and must not be empty, and unknown keys are errors.
-- `paths` are gitignore-style patterns matched against repository-relative paths, as `[lint] ignore` is: a pattern without a slash matches at any depth, and a directory covers everything below it.
+- `paths` are gitignore-style patterns matched against repository-relative paths, as `[lint] ignore` is, wherever the file is: a pattern without a slash matches at any depth, and a directory covers everything below it.
 - An unknown rule, or a rule that is off, is a configuration error (exit 2). So is an exemptions file that is missing or does not parse; the message names the file and the line.
 - A finding the entry exempts is dropped together with its fix.
 - A run over the whole repository (`--all` with no paths) reports each exact path that does not exist as a `lint/exempt` error, so the list only shrinks. An exact path contains a slash before its last segment, as `apps/api/src/worker/fetch.ts` or `/fetch.ts` do, and no `*`, `?`, `[`, `{`, `\` or leading `!`. Glob patterns and slash-free names, which match at any depth, are not judged.

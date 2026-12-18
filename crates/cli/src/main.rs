@@ -79,6 +79,10 @@ struct RunArgs {
     #[arg(long)]
     ts: bool,
 
+    /// The configuration file, relative to the current directory; wins over FMTKIT_CONFIG. Defaults to fmtkit.toml at the repository root.
+    #[arg(long, value_name = "FILE")]
+    config: Option<PathBuf>,
+
     /// Worker threads; 0 means one per CPU. Defaults to FMTKIT_JOBS, then `jobs` in fmtkit.toml, then one per CPU.
     #[arg(long, short)]
     jobs: Option<usize>,
@@ -177,7 +181,7 @@ fn run(mode: Mode, args: RunArgs) -> ExitCode {
     };
 
     if let Some(path) = &args.stdin_filepath {
-        return format_stdin(mode, &cwd, args.resolve_imports, path);
+        return format_stdin(mode, &cwd, &args, path);
     }
 
     let color = match args.color {
@@ -239,7 +243,8 @@ fn execute(session: &mut Session, call: &Call, progress: &Progress, out: &mut dy
 /// The configuration and options `call` runs with.
 fn prepare(call: &Call) -> Result<(Config, Options), Failure> {
     let args = &call.args;
-    let mut config = Config::load(&call.root).map_err(|e| Failure(EXIT_USAGE, e.to_string()))?.config;
+    let flag = args.config.as_ref().map(|path| call.cwd.join(path));
+    let mut config = Config::load(&call.root, flag.as_deref()).map_err(|e| Failure(EXIT_USAGE, e.to_string()))?.config;
 
     config.go.resolve_imports |= args.resolve_imports;
 
@@ -285,14 +290,15 @@ impl From<EngineError> for Failure {
     }
 }
 
-fn format_stdin(mode: Mode, cwd: &Path, resolve_imports: bool, path: &Path) -> ExitCode {
+fn format_stdin(mode: Mode, cwd: &Path, args: &RunArgs, path: &Path) -> ExitCode {
     let root = fmtkit_discover::find_root(cwd);
-    let mut config = match Config::load(&root) {
+    let flag = args.config.as_ref().map(|config| cwd.join(config));
+    let mut config = match Config::load(&root, flag.as_deref()) {
         Ok(loaded) => loaded.config,
         Err(e) => return fail(EXIT_USAGE, &e.to_string()),
     };
 
-    config.go.resolve_imports |= resolve_imports;
+    config.go.resolve_imports |= args.resolve_imports;
 
     let path = cwd.join(path);
     let mut source = String::new();
